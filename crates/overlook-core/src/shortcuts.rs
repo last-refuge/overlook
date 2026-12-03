@@ -68,6 +68,33 @@ impl ShortcutContext {
     }
 }
 
+/// Keys Overlook binds itself, which no shortcut can take in an overlapping context:
+/// composer formatting anywhere in the window, extending the selection in the message list,
+/// and moving between events in the calendar. The app's keymap binds exactly these.
+pub const FIXED_SHORTCUTS: &[(&str, ShortcutContext, &str)] = &[
+    ("ctrl-b", ShortcutContext::Window, "Bold"),
+    ("ctrl-i", ShortcutContext::Window, "Italic"),
+    ("ctrl-shift-x", ShortcutContext::Window, "Strikethrough"),
+    ("ctrl-shift-c", ShortcutContext::Window, "Code"),
+    ("ctrl-shift-8", ShortcutContext::Window, "Bulleted list"),
+    ("ctrl-shift-7", ShortcutContext::Window, "Numbered list"),
+    ("ctrl-shift-9", ShortcutContext::Window, "Quote"),
+    ("shift-down", ShortcutContext::MessageList, "Extend selection down"),
+    ("shift-up", ShortcutContext::MessageList, "Extend selection up"),
+    ("down", ShortcutContext::Calendar, "Next event"),
+    ("up", ShortcutContext::Calendar, "Previous event"),
+];
+
+/// The fixed binding (see [`FIXED_SHORTCUTS`]) that giving `action` the normalized
+/// `keystroke` would collide with, by what it does.
+pub fn fixed_shortcut_for(action: ShortcutAction, keystroke: &str) -> Option<&'static str> {
+    let ctx = effective_context_for(action, keystroke);
+    FIXED_SHORTCUTS
+        .iter()
+        .find(|(key, fixed_ctx, _)| ctx.overlaps(*fixed_ctx) && keystrokes_conflict(keystroke, key))
+        .map(|(_, _, used_for)| *used_for)
+}
+
 /// Logical grouping for displaying actions in Settings -> Keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ShortcutCategory {
@@ -453,6 +480,11 @@ pub struct ShortcutConflict {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShortcutSetError {
     Invalid(ShortcutError),
+    /// The key is one Overlook binds itself in that context.
+    Fixed {
+        keystroke: String,
+        used_for: &'static str,
+    },
     Conflict {
         keystroke: String,
         conflicts_with: Vec<ShortcutAction>,
@@ -463,6 +495,9 @@ impl fmt::Display for ShortcutSetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(e) => write!(f, "{e}"),
+            Self::Fixed { keystroke, used_for } => {
+                write!(f, "{} is used for {used_for} and cannot be reassigned.", format_keystroke(keystroke))
+            }
             Self::Conflict { keystroke, conflicts_with } => {
                 let names: Vec<&str> = conflicts_with.iter().map(|a| a.label()).collect();
                 write!(
@@ -604,6 +639,9 @@ impl ShortcutPrefs {
         raw_keystroke: &str,
     ) -> Result<String, ShortcutSetError> {
         let norm = normalize_keystroke(raw_keystroke).map_err(ShortcutSetError::Invalid)?;
+        if let Some(used_for) = fixed_shortcut_for(action, &norm) {
+            return Err(ShortcutSetError::Fixed { keystroke: norm, used_for });
+        }
         let conflicts = self.conflict_for(action, &norm);
         if !conflicts.is_empty() {
             return Err(ShortcutSetError::Conflict {
@@ -1179,6 +1217,23 @@ mod tests {
         assert!(reset_all(&mut prefs));
         assert!(!reset_all(&mut prefs));
         assert_eq!(prefs.override_count(), 0);
+    }
+
+    #[test]
+    fn overrides_cannot_take_keys_overlook_binds_itself() {
+        let mut prefs = ShortcutPrefs::default();
+        // Down moves between events in the calendar; deleting there instead is refused.
+        assert_eq!(
+            prefs.set_override_checked(ShortcutAction::CalendarDeleteSelected, "down"),
+            Err(ShortcutSetError::Fixed { keystroke: "down".into(), used_for: "Next event" })
+        );
+        assert_eq!(prefs.binding(ShortcutAction::CalendarDeleteSelected), ShortcutAction::CalendarDeleteSelected.default_binding(prefs.preset));
+        // Composer formatting keys are taken everywhere.
+        assert!(matches!(prefs.set_override_checked(ShortcutAction::SyncNow, "ctrl-b"), Err(ShortcutSetError::Fixed { .. })));
+        assert!(matches!(prefs.set_override_checked(ShortcutAction::Archive, "ctrl-shift-x"), Err(ShortcutSetError::Fixed { .. })));
+        // The same key in a context the fixed binding doesn't reach is fine.
+        assert_eq!(prefs.set_override_checked(ShortcutAction::NextConversation, "down").unwrap(), "down");
+        assert_eq!(prefs.set_override_checked(ShortcutAction::CalendarNext, "shift-down").unwrap(), "shift-down");
     }
 
     #[test]
