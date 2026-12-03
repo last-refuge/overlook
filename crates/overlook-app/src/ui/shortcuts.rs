@@ -333,10 +333,18 @@ impl MailWindow {
         if self.prefs.shortcuts.preset == preset {
             return;
         }
-        self.prefs.shortcuts.set_preset(preset);
+        let reset = self.prefs.shortcuts.set_preset(preset);
         if let Some(state) = self.settings.as_mut() {
             state.keyboard.recording = None;
-            state.keyboard.error = None;
+            // Say which custom shortcuts the new preset took back, on the first one's row.
+            state.keyboard.error = reset.first().map(|(action, key)| {
+                let mut message = format!("{} uses {} itself, so this is back to the preset's key.", preset.label(), format_keystroke(key));
+                if reset.len() > 1 {
+                    let others: Vec<&str> = reset[1..].iter().map(|(a, _)| a.label()).collect();
+                    message.push_str(&format!(" So are {}.", others.join(", ")));
+                }
+                (*action, message)
+            });
         }
         self.save_prefs(cx);
         cx.notify();

@@ -553,14 +553,28 @@ impl ShortcutPrefs {
         effective_context_for(action, &self.binding(action))
     }
 
-    /// Switches the active preset and drops any override that happens to match the new preset's default.
-    pub fn set_preset(&mut self, preset: ShortcutPreset) {
+    /// Switches the active preset and drops any override that happens to match the new preset's
+    /// default. An override whose key the new preset gives another action (or that Overlook
+    /// binds itself) is dropped too, so both never fire on one key: those actions go back to the
+    /// preset's key, and are returned with the key they had.
+    pub fn set_preset(&mut self, preset: ShortcutPreset) -> Vec<(ShortcutAction, String)> {
         self.preset = preset;
         self.overrides.retain(|action, raw| {
             normalize_keystroke(raw)
                 .ok()
                 .is_some_and(|norm| norm != action.default_binding(preset))
         });
+        let mut reset = Vec::new();
+        // Dropping one override restores a preset key, which may clash with another override.
+        while let Some(action) = self.overrides.keys().copied().find(|&action| {
+            let key = self.binding(action);
+            fixed_shortcut_for(action, &key).is_some() || !self.conflict_for(action, &key).is_empty()
+        }) {
+            let key = self.binding(action);
+            self.overrides.remove(&action);
+            reset.push((action, key));
+        }
+        reset
     }
 
     /// Number of active custom overrides differing from the active preset's defaults.
@@ -1237,18 +1251,24 @@ mod tests {
     }
 
     #[test]
-    fn switching_preset_detects_conflicts_with_existing_overrides() {
+    fn switching_preset_resets_overrides_whose_keys_the_new_preset_uses() {
         let mut prefs = ShortcutPrefs::default();
-        // `c` is free in Outlook preset.
+        // `c` is free in Outlook preset, and so is F6.
         prefs.set_override_checked(ShortcutAction::SyncNow, "c").unwrap();
+        prefs.set_override_checked(ShortcutAction::Compose, "f6").unwrap();
         assert!(find_conflicts(&prefs).is_empty());
 
-        // Switching to Gmail makes Compose = `c`, conflicting with SyncNow = `c`.
-        prefs.set_preset(ShortcutPreset::Gmail);
-        let conflicts = find_conflicts(&prefs);
-        assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].action_a, ShortcutAction::Compose);
-        assert_eq!(conflicts[0].action_b, ShortcutAction::SyncNow);
+        // Gmail gives `c` to Compose, but Compose keeps F6 here, so `c` stays SyncNow's.
+        assert!(prefs.set_preset(ShortcutPreset::Gmail).is_empty());
+        assert_eq!(prefs.binding(ShortcutAction::SyncNow), "c");
+
+        // Without the Compose override, Gmail's `c` wins and SyncNow returns to its preset key.
+        prefs.set_preset(ShortcutPreset::Outlook);
+        assert!(prefs.reset_action(ShortcutAction::Compose));
+        assert_eq!(prefs.set_preset(ShortcutPreset::Gmail), vec![(ShortcutAction::SyncNow, "c".to_owned())]);
+        assert!(!prefs.is_overridden(ShortcutAction::SyncNow));
+        assert_eq!(prefs.binding(ShortcutAction::Compose), "c");
+        assert!(find_conflicts(&prefs).is_empty());
     }
 
     #[test]
