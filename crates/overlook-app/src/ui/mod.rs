@@ -1774,9 +1774,16 @@ impl MailWindow {
                     return;
                 }
                 if let Ok(index) = index {
-                    this.cache_other_index(acct, index);
+                    this.cache_other_index(acct.clone(), index);
                     if this.all_inboxes_active() {
                         this.refresh_mail();
+                        cx.notify();
+                    }
+                    // The open conversation is this account's (All Inboxes): show what the
+                    // sync brought, so the reader and Reply don't keep the old messages.
+                    let open = this.selected.clone().filter(|sel| sel.account_id == acct);
+                    if open.is_some_and(|sel| !this.message_ids_in(&sel).is_empty()) {
+                        this.load_thread(cx);
                         cx.notify();
                     }
                 }
