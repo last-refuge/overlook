@@ -794,31 +794,27 @@ impl MailWindow {
             let c = self.composer.as_ref().expect("checked above");
             (c.draft.account_id.clone(), c.draft.id.clone(), c.last_saved.is_some(), c.pending_saves > 0, c.draft.clone())
         };
-        if had_pending {
-            self.unwanted_drafts.insert(old_id.clone());
-        }
-        if had_saved {
-            let _ = self.store.delete_draft(&old_account, &old_id);
-        }
-
         let new_id = DraftId::generate();
         let old_dir = self.outgoing_dir.join(old_id.as_str());
         let new_dir = self.outgoing_dir.join(new_id.as_str());
         // Move only listed (user-attached) files; signature images belong to the old account's signature.
         draft.attachments.retain(DraftAttachment::is_listed);
-        if !draft.attachments.is_empty() {
-            let _ = std::fs::create_dir_all(&new_dir);
-            for att in &mut draft.attachments {
-                let src = std::path::PathBuf::from(&att.local_path);
-                let file_name = src.file_name().map(|n| n.to_owned()).unwrap_or_else(|| std::ffi::OsString::from(&att.filename));
-                let dst = new_dir.join(file_name);
-                if src != dst {
-                    if std::fs::rename(&src, &dst).is_err() && std::fs::copy(&src, &dst).is_ok() {
-                        let _ = std::fs::remove_file(&src);
-                    }
-                    att.local_path = dst.to_string_lossy().into_owned();
-                }
+        // Copied before anything is retired: if a file can't be, the draft stays as it was,
+        // under its old account, with its files where they were.
+        if let Err(name) = copy_staged_files(&mut draft.attachments, &new_dir) {
+            let from = self.known_account(&old_account).map(|a| a.email).unwrap_or_default();
+            if let Some(c) = self.composer.as_mut() {
+                c.error = Some(format!("Couldn’t move “{name}” to the new draft, so this message is still from {from}."));
             }
+            cx.notify();
+            return;
+        }
+
+        if had_pending {
+            self.unwanted_drafts.insert(old_id.clone());
+        }
+        if had_saved {
+            let _ = self.store.delete_draft(&old_account, &old_id);
         }
         if !had_pending {
             let _ = std::fs::remove_dir_all(&old_dir);
@@ -1790,6 +1786,29 @@ pub(super) fn stage_attachment(original: &str, content: &[u8], dir: &std::path::
     Ok(DraftAttachment { id, filename: name, mime_type: mime_type.into(), size_bytes: content.len() as u64, local_path: dest.to_string_lossy().to_string(), content_id })
 }
 
+/// Copies a draft's staged files into `new_dir`, each into its own attachment folder, and
+/// points the attachments at the copies. All or nothing: when a file can't be copied, the
+/// copies made so far are removed, the attachments are left unchanged and the error is the
+/// file's name. The originals are never touched. Blocking.
+fn copy_staged_files(attachments: &mut [DraftAttachment], new_dir: &std::path::Path) -> Result<(), String> {
+    let mut copied = Vec::with_capacity(attachments.len());
+    for att in attachments.iter() {
+        let src = std::path::PathBuf::from(&att.local_path);
+        let file_name = src.file_name().map(|n| n.to_owned()).unwrap_or_else(|| std::ffi::OsString::from(&att.filename));
+        let dst = new_dir.join(att.id.as_str()).join(file_name);
+        let ok = dst.parent().is_some_and(|folder| std::fs::create_dir_all(folder).is_ok()) && std::fs::copy(&src, &dst).is_ok();
+        if !ok {
+            let _ = std::fs::remove_dir_all(new_dir);
+            return Err(att.filename.clone());
+        }
+        copied.push(dst.to_string_lossy().into_owned());
+    }
+    for (att, path) in attachments.iter_mut().zip(copied) {
+        att.local_path = path;
+    }
+    Ok(())
+}
+
 fn read_receipt_toggle_label(requested: bool) -> &'static str {
     if requested {
         overlook_core::read_receipt::REQUEST_READ_RECEIPT_ACTIVE_LABEL
@@ -1800,8 +1819,33 @@ fn read_receipt_toggle_label(requested: bool) -> &'static str {
 
 #[cfg(test)]
 mod attachment_tests {
-    use super::{prepare_attachments, stage_attachment};
+    use super::{copy_staged_files, prepare_attachments, stage_attachment};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn changing_from_keeps_every_staged_file_when_one_cannot_be_copied() {
+        let root = tempfile::tempdir().unwrap();
+        let old_dir = root.path().join("old-draft");
+        let new_dir = root.path().join("new-draft");
+        let first = stage_attachment("notes.txt", b"first", &old_dir, 0, None, false).unwrap();
+        let second = stage_attachment("notes.txt", b"second", &old_dir, 0, None, false).unwrap();
+        let mut missing = stage_attachment("gone.txt", b"gone", &old_dir, 0, None, false).unwrap();
+        std::fs::remove_file(&missing.local_path).unwrap();
+        missing.local_path = old_dir.join("nowhere").join("gone.txt").to_string_lossy().into_owned();
+
+        let mut attachments = vec![first.clone(), second.clone(), missing.clone()];
+        assert_eq!(copy_staged_files(&mut attachments, &new_dir), Err("gone.txt".to_owned()));
+        assert_eq!(attachments.iter().map(|a| &a.local_path).collect::<Vec<_>>(), [&first.local_path, &second.local_path, &missing.local_path]);
+        assert_eq!(std::fs::read(&first.local_path).unwrap(), b"first", "the original is kept");
+        assert!(!new_dir.exists(), "partial copies are removed");
+
+        // Two files with the same name keep their own folders.
+        let mut attachments = vec![first.clone(), second.clone()];
+        copy_staged_files(&mut attachments, &new_dir).unwrap();
+        assert!(attachments.iter().all(|a| a.local_path.starts_with(new_dir.to_str().unwrap())));
+        assert_eq!(std::fs::read(&attachments[0].local_path).unwrap(), b"first");
+        assert_eq!(std::fs::read(&attachments[1].local_path).unwrap(), b"second");
+    }
 
     #[test]
     fn attachments_are_copied_privately_with_clean_names_and_limits() {
