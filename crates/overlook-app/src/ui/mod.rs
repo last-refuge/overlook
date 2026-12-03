@@ -761,8 +761,8 @@ pub struct MailWindow {
     recent_moves: Vec<MailboxView>,
     /// When this window opened; mail older than this is never announced as new.
     session_started: i64,
-    /// Reply drafts discarded or closed empty while their first save was still running;
-    /// the save removes them again when it lands.
+    /// Drafts discarded, closed empty or moved to another From account while a save of
+    /// them was still running; the save removes them again when it lands.
     unwanted_drafts: HashSet<DraftId>,
     /// The message list draws only the rows in view; it keeps the rows it was last given
     /// so a change re-measures just the rows that differ.

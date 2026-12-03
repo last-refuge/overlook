@@ -629,6 +629,7 @@ impl MailWindow {
         }
         let mut draft = c.draft.clone();
         let draft_id = draft.id.clone();
+        let draft_account = draft.account_id.clone();
         self.composer.as_mut().expect("the autosaved composer is open").pending_saves += 1;
         let store = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -639,6 +640,16 @@ impl MailWindow {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                // The draft was retired while this save ran (its From account changed), and
+                // the save has just written it back: remove it again. The id stays listed,
+                // since another autosave of it may still be running.
+                if result.is_ok() && this.unwanted_drafts.contains(&draft_id) {
+                    let _ = this.store.delete_draft(&draft_account, &draft_id);
+                    this.forget_staged_files(&draft_id);
+                    this.reload_drafts(cx);
+                    cx.notify();
+                    return;
+                }
                 let Some(c) = this.composer.as_mut().filter(|c| c.draft.id == draft_id) else { return };
                 c.pending_saves = c.pending_saves.saturating_sub(1);
                 match result {
