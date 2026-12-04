@@ -1774,9 +1774,16 @@ impl MailWindow {
                     return;
                 }
                 if let Ok(index) = index {
-                    this.cache_other_index(acct, index);
+                    this.cache_other_index(acct.clone(), index);
                     if this.all_inboxes_active() {
                         this.refresh_mail();
+                        cx.notify();
+                    }
+                    // The open conversation is this account's (All Inboxes): show what the
+                    // sync brought, so the reader and Reply don't keep the old messages.
+                    let open = this.selected.clone().filter(|sel| sel.account_id == acct);
+                    if open.is_some_and(|sel| !this.message_ids_in(&sel).is_empty()) {
+                        this.load_thread(cx);
                         cx.notify();
                     }
                 }
@@ -4503,7 +4510,8 @@ impl MailWindow {
             return self.move_offline(ids, label_id, window, cx);
         }
         let labels = self.labels_for_account(&account);
-        let name = labels.iter().find(|l| l.id == label_id).map(|l| l.name.clone()).unwrap_or_default();
+        // Another account's label would fail while the Archive below went through.
+        let Some(name) = labels.iter().find(|l| l.id == label_id).map(|l| l.name.clone()) else { return };
         let inbox = labels.iter().find(|l| l.kind == LabelKind::Inbox).map(|l| l.id.clone());
         let index = self.index_for(&account);
         let was_in_inbox: Vec<MessageId> = ids
@@ -4555,7 +4563,10 @@ impl MailWindow {
             let Some(owner) = owner else {
                 return crate::ui::toast(window, cx, crate::notify::Level::Info, "Select conversations from one account to move to a folder.");
             };
-            if by_account.keys().any(|a| a != &owner) {
+            // The folder must be that account's too: the Move picker can offer the active
+            // account's folders for another account's mail in All Inboxes. Nothing is changed.
+            let foreign_folder = !self.labels_for_account(&owner).iter().any(|l| &l.id == label_id);
+            if foreign_folder || by_account.keys().any(|a| a != &owner) {
                 return crate::ui::toast(window, cx, crate::notify::Level::Info, "Conversations can only be moved to folders in their own account.");
             }
             let ids = by_account.remove(&owner).unwrap_or_default();
