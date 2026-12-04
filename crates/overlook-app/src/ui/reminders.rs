@@ -400,7 +400,6 @@ impl Render for ReminderWindow {
                     .when_some(selected, |body, reminder| {
                         body.child(self.list(now(), p, window, cx))
                             .child(self.selected_details(reminder, p, cx))
-                            .child(self.actions(cx))
                     })
                     .when(selected.is_none(), |body| {
                         body.child(
@@ -425,7 +424,24 @@ impl Render for ReminderWindow {
                                         .child("Snoozed reminders return here when they’re due."),
                                 ),
                         )
-                    }),
+                    })
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_end()
+                            .justify_end()
+                            .gap(px(8.))
+                            .when(selected.is_some(), |footer| {
+                                footer.child(div().flex_1().min_w_0().child(self.actions(cx)))
+                            })
+                            .child(
+                                Button::new("close-reminders")
+                                    .outline()
+                                    .small()
+                                    .label("Close")
+                                    .on_click(|_, window, _| window.remove_window()),
+                            ),
+                    ),
             )
     }
 }
