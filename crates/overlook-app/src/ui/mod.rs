@@ -815,7 +815,12 @@ pub struct MailWindow {
     downloaded_attachments: HashSet<AttachmentId>,
     attachment_presence_gen: u64,
     /// Cached plain-text HTML per message in the open thread.
-    plain_text_html_cache: std::cell::RefCell<HashMap<MessageId, (u64, SharedString)>>,
+    /// Native text views by message: source fingerprint, built view HTML, whether it has text.
+    plain_text_html_cache: std::cell::RefCell<HashMap<MessageId, (u64, SharedString, bool)>>,
+    /// HTML bodies being converted to text in the background, by source fingerprint.
+    plain_text_converting: std::cell::RefCell<HashMap<MessageId, u64>>,
+    /// The last Retry on the missing-browser banner still found no browser.
+    browser_retry_missed: bool,
     /// The message whose sender's contact card is open.
     /// The name whose card is pinned under a message header: the message and the lower-cased
     /// address.
@@ -1212,6 +1217,8 @@ impl MailWindow {
             downloaded_attachments: HashSet::new(),
             attachment_presence_gen: 0,
             plain_text_html_cache: std::cell::RefCell::new(HashMap::new()),
+            plain_text_converting: std::cell::RefCell::new(HashMap::new()),
+            browser_retry_missed: false,
             quick_look: None,
             contact_card: None,
             recipients_expanded: BTreeSet::new(),
@@ -1402,7 +1409,25 @@ impl MailWindow {
         .detach();
         // Keep a Chromium started so the first message opens without its launch (paused while
         // hidden: see `browser_engine::set_prewarm`).
+        crate::browser_engine::set_plain_text_only(this.prefs.prefer_plain_text);
         crate::browser_engine::prewarm();
+        // Find the browser off the UI thread, then look again every 30 seconds while none is
+        // found, so installing one brings formatted mail back without a restart.
+        cx.spawn(async move |this, cx| loop {
+            let found = cx.background_spawn(async { crate::browser_engine::detect_browser() }).await;
+            if this.update(cx, |this, cx| {
+                if found { this.browser_retry_missed = false; }
+                cx.notify();
+            }).is_err() {
+                break;
+            }
+            loop {
+                cx.background_executor().timer(Duration::from_secs(30)).await;
+                if this.upgrade().is_none() { return; }
+                if !crate::browser_engine::browser_available() { break; }
+            }
+        })
+        .detach();
         this.refresh_other_contacts(cx);
         // A fresh process has not reached any provider yet: say so until a probe succeeds.
         for a in this.accounts.clone().into_iter().filter(|_| first_start) {
@@ -3873,7 +3898,7 @@ impl MailWindow {
     fn schedule_prerender(&mut self, cx: &mut Context<Self>) {
         self.prerender = None;
         let Some(size) = crate::browser_body::reader_size() else { return };
-        if self.prefs.remote_images == RemoteImages::Allow {
+        if self.prefs.remote_images == RemoteImages::Allow || self.reading_plain_text() {
             return;
         }
         let Some(i) = self.selected.as_ref().and_then(|sel| self.conversations.iter().position(|c| ConversationRef::of(c) == *sel)) else { return };
@@ -3888,7 +3913,7 @@ impl MailWindow {
             return;
         }
         let store = self.store.clone();
-        let appearance = cx.palette().email_body_appearance(self.prefs.dark_message_body);
+        let appearance = cx.palette().email_body_appearance(!self.prefs.light_message_body);
         let fonts = self.prefs.fonts.clone();
         self.prerender = Some(cx.spawn(async move |this, cx| {
             // Let the open message paint and quick j/k runs settle before starting.
@@ -3945,7 +3970,7 @@ impl MailWindow {
                             cache.pop_front();
                         }
                         drop(cache);
-                        if crate::browser_body::is_rendered(&html, false, appearance.dark_paper(), size) {
+                        if this.reading_plain_text() || crate::browser_body::is_rendered(&html, false, appearance.dark_paper(), size) {
                             return None;
                         }
                         Some(crate::browser_body::prerender(html, false, appearance.dark_paper(), size, cx))

@@ -8,7 +8,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::base::InteractiveElementExt as _;
-use gpui_kit::component::{Sizable, StyledExt};
+use gpui_kit::component::{Disableable, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use gpui_kit::base::{h_flex, v_flex};
@@ -105,7 +105,9 @@ impl MailWindow {
         let mut active = std::collections::HashSet::new();
         let reserved = self.composer.as_ref().map_or(0, |c| usize::from(c.preview) + usize::from(c.quote_shown));
         let reading = self.outbox_selected.is_none() && (self.composer.is_none() || self.composer_is_inline());
-        if let Some(summary) = self.active_summary().filter(|_| reading) {
+        // Plain-text reading keeps no browser for messages, in every window: each window's next
+        // render drops them (and their Chromium processes), whichever window changed the mode.
+        if let Some(summary) = self.active_summary().filter(|_| reading && !self.reading_plain_text()) {
             active.insert(format!("message-{}", summary.latest_message_id));
             if let Some(source) = self.composer.as_ref().and_then(|c| c.draft.in_reply_to.as_ref()).filter(|id| self.expanded.contains(id)) {
                 active.insert(format!("message-{source}"));
@@ -140,7 +142,7 @@ impl MailWindow {
         cx: &mut Context<Self>,
     ) -> (AnyElement, usize) {
         let reading = key.starts_with("message-");
-        let appearance = cx.palette().email_body_appearance(reading && self.prefs.dark_message_body);
+        let appearance = cx.palette().email_body_appearance(reading && !self.prefs.light_message_body);
         if reading && !self.live_browser_messages.borrow().contains(&key) {
             return (self.message_text_fallback(original, &key, appearance, cx), 0);
         }
@@ -378,36 +380,30 @@ impl MailWindow {
         }
     }
 
-    /// A plain-text message, drawn natively: no browser process, nothing to wait for.
-    /// `plain_text_html` is memoized per message so `render()` does not rebuild it every frame.
-    fn native_text_body(&self, m: &Message, appearance: EmailBodyAppearance, cx: &App) -> AnyElement {
-        let text = m.body.text.as_deref().unwrap_or_default();
-        let html = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            text.len().hash(&mut h);
-            text.as_bytes().get(..256).hash(&mut h);
-            text.as_bytes().get(text.len().saturating_sub(256)..).hash(&mut h);
-            let fp = h.finish();
-            let mut cache = self.plain_text_html_cache.borrow_mut();
-            if let Some((old_fp, cached)) = cache.get(&m.id) {
-                if *old_fp == fp {
-                    cached.clone()
-                } else {
-                    let built: SharedString = plain_text_html(text).into();
-                    cache.insert(m.id.clone(), (fp, built.clone()));
-                    built
-                }
-            } else {
-                let built: SharedString = plain_text_html(text).into();
-                cache.insert(m.id.clone(), (fp, built.clone()));
-                built
+    /// A message drawn natively as plain text: no browser process, nothing to wait for. Uses the
+    /// text/plain part, or text converted from the HTML part when there is none (plain-text
+    /// reading, or no browser engine). Memoized per message so `render()` does not rebuild it
+    /// every frame; HTML is converted off the UI thread, showing the snippet meanwhile.
+    fn native_text_body(&self, m: &Message, appearance: EmailBodyAppearance, cx: &mut Context<Self>) -> AnyElement {
+        let (source, from_html) = native_text_source(&m.body);
+        let fp = text_fingerprint(source, from_html);
+        let cached = self.plain_text_html_cache.borrow().get(&m.id).filter(|(old, _, _)| *old == fp).map(|(_, html, has)| (html.clone(), *has));
+        let (html, has_content) = match cached {
+            Some(hit) => hit,
+            None if !from_html => {
+                let built: SharedString = plain_text_html(source).into();
+                self.plain_text_html_cache.borrow_mut().insert(m.id.clone(), (fp, built.clone(), true));
+                (built, true)
+            }
+            None => {
+                self.convert_html_text(m.id.clone(), fp, source.to_owned(), cx);
+                (plain_text_html(&m.snippet).into(), !m.snippet.trim().is_empty())
             }
         };
         let body = NativeTextBody {
             id: SharedString::from(format!("text-{}", m.id)),
             html,
-            has_content: !text.trim().is_empty(),
+            has_content,
             font_family: SharedString::from(self.prefs.fonts.effective_native_reading_family().to_owned()),
             font_size: self.prefs.fonts.native_reading_size(),
             appearance,
@@ -415,8 +411,48 @@ impl MailWindow {
         email_paper(body, appearance, cx).into_any_element()
     }
 
+    /// Converts untrusted HTML to plain text in the background (a full, bounded HTML5 parse is
+    /// too slow for a frame) and caches it for `native_text_body`. Deduplicated per message.
+    fn convert_html_text(&self, id: MessageId, fp: u64, html: String, cx: &mut Context<Self>) {
+        if self.plain_text_converting.borrow().get(&id) == Some(&fp) {
+            return;
+        }
+        self.plain_text_converting.borrow_mut().insert(id.clone(), fp);
+        cx.spawn(async move |this, cx| {
+            let (built, has_content) = cx
+                .background_spawn(async move {
+                    let text = overlook_core::sanitize::html_to_text(&html);
+                    (plain_text_html(&text), !text.trim().is_empty())
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.plain_text_converting.borrow().get(&id) == Some(&fp) {
+                    this.plain_text_converting.borrow_mut().remove(&id);
+                    this.plain_text_html_cache.borrow_mut().insert(id, (fp, built.into(), has_content));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Received messages are drawn as native plain text: by the user's choice, or because no
+    /// browser engine was found (then with an explicit banner, never silently).
+    pub(super) fn reading_plain_text(&self) -> bool {
+        self.prefs.prefer_plain_text || !crate::browser_engine::browser_available()
+    }
+
+    pub(super) fn toggle_plain_text(&mut self, cx: &mut Context<Self>) {
+        self.prefs.prefer_plain_text = !self.prefs.prefer_plain_text;
+        // A pre-render already under way would otherwise still start Chromium.
+        self.prerender = None;
+        self.save_prefs(cx);
+        cx.notify();
+    }
+
     fn toggle_message_body_appearance(&mut self, cx: &mut Context<Self>) {
-        self.prefs.dark_message_body = !self.prefs.dark_message_body;
+        self.prefs.light_message_body = !self.prefs.light_message_body;
         self.save_prefs(cx);
     }
 
@@ -506,7 +542,7 @@ impl MailWindow {
             .map(|l| (overlook_core::sidebar::folder_title(&l.name).to_owned(), p.label_color(l.color.as_deref())))
             .collect();
         let newest = self.thread.iter().max_by_key(|m| m.date).cloned();
-        let dark_body = p.email_body_appearance(self.prefs.dark_message_body).dark;
+        let dark_body = p.email_body_appearance(!self.prefs.light_message_body).dark;
         let body_theme_label = if dark_body { "Use light message body" } else { "Use dark message body" };
 
         let header = v_flex()
@@ -538,6 +574,31 @@ impl MailWindow {
                                 .accessibility_label(body_theme_label)
                                 .tooltip(body_theme_label)
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_message_body_appearance(cx))),
+                        )
+                    })
+                    .when(newest.is_some(), |d| {
+                        let plain = self.prefs.prefer_plain_text;
+                        // Without a browser, plain text is all there is: say so rather than offer a
+                        // switch that changes nothing.
+                        let forced = !plain && !crate::browser_engine::browser_available();
+                        let label = if forced {
+                            "Plain text: no Chromium-based browser was found"
+                        } else if plain {
+                            "Show formatted messages"
+                        } else {
+                            "Show messages as plain text"
+                        };
+                        d.child(
+                            Button::new("message-plain-text")
+                                .ghost()
+                                .small()
+                                .size(px(32.))
+                                .p(px(0.))
+                                .disabled(forced)
+                                .child(icon("type").size(px(17.)).text_color(if plain || forced { p.accent } else { p.muted }))
+                                .accessibility_label(label)
+                                .tooltip(label)
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_plain_text(cx))),
                         )
                     })
                     .when(self.can_snooze_account(&summary.account_id), |d| {
@@ -818,13 +879,14 @@ impl MailWindow {
 
     fn render_message_expanded(&self, m: &Message, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *cx.palette();
+        let plain_text = self.reading_plain_text();
         let rich_body = self.live_browser_messages.borrow().contains(&format!("message-{}", m.id));
         let attachments: Vec<&Attachment> = m.attachments.iter().filter(|a| !rich_body || !embedded_in_body(a, &m.body)).collect();
         let who = if m.is_outgoing { Address::named("You", &self.account_email(&m.account_id)) } else { m.from.clone() };
         let owner = self.owner();
         let allow_remote = self.remote_allowed.contains(&m.id) || self.prefs.remote_images == RemoteImages::Allow;
-        let (body_view, remote_resources) = if m.body.html.is_none() && m.body.text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
-            (self.native_text_body(m, p.email_body_appearance(self.prefs.dark_message_body), cx), 0)
+        let (body_view, remote_resources) = if plain_text || (m.body.html.is_none() && m.body.text.as_deref().is_some_and(|t| !t.trim().is_empty())) {
+            (self.native_text_body(m, p.email_body_appearance(!self.prefs.light_message_body), cx), 0)
         } else {
             let content_rev = self.thread_revision.wrapping_mul(31) ^ self.thread_history_revision;
             self.browser_message_body(
@@ -985,6 +1047,55 @@ impl MailWindow {
                                     cx.notify();
                                 })),
                         ),
+                )
+            })
+            .when(plain_text && m.body.html.is_some(), |d| {
+                // Never a silent switch: say why formatting is missing and how to get it back.
+                let missing = !self.prefs.prefer_plain_text;
+                let text = if !missing {
+                    "Shown as plain text. Formatting, images and layout are not displayed."
+                } else if self.browser_retry_missed {
+                    "Still no Chromium-based browser found. Install Chromium (or Google Chrome, Brave, Microsoft Edge or Vivaldi), \
+                     or set OVERLOOK_BROWSER_BIN to its absolute path, then retry."
+                } else {
+                    "Simplified plain-text view: no Chromium-based browser was found to show this message's formatting. \
+                     Install Chromium (or Google Chrome, Brave, Microsoft Edge or Vivaldi), or set OVERLOOK_BROWSER_BIN to its absolute path."
+                };
+                d.child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(p.chip)
+                        .text_size(crate::ui::ui_px(12.))
+                        .text_color(p.muted)
+                        .child(icon(if missing { "circle-alert" } else { "type" }).flex_none().size(px(14.)).text_color(p.muted))
+                        .child(div().flex_1().min_w_0().child(text))
+                        .child(if missing {
+                            Button::new(SharedString::from(format!("browser-retry-{}", m.id)))
+                                .ghost()
+                                .xsmall()
+                                .label("Retry")
+                                .on_click(cx.listener(|_this, _, _window, cx| {
+                                    cx.spawn(async move |this, cx| {
+                                        let found = cx.background_spawn(async { crate::browser_engine::detect_browser() }).await;
+                                        this.update(cx, |this, cx| {
+                                            this.browser_retry_missed = !found;
+                                            cx.notify();
+                                        })
+                                        .ok();
+                                    })
+                                    .detach();
+                                }))
+                        } else {
+                            Button::new(SharedString::from(format!("show-formatted-{}", m.id)))
+                                .ghost()
+                                .xsmall()
+                                .label("Show formatted")
+                                .on_click(cx.listener(|this, _, _window, cx| this.toggle_plain_text(cx)))
+                        }),
                 )
             })
             .child(div().w_full().min_w_0().child(body_view))
@@ -1728,6 +1839,26 @@ fn placeholder_text(source: &str) -> String {
     out
 }
 
+/// What a message's native text view shows: its text/plain part when that has any text,
+/// otherwise its HTML part (`true`: to be converted to text).
+fn native_text_source(body: &Body) -> (&str, bool) {
+    match body.text.as_deref().filter(|t| !t.trim().is_empty()) {
+        Some(text) => (text, false),
+        None => (body.html.as_deref().unwrap_or_default(), true),
+    }
+}
+
+/// Cheap per-frame identity for a cached text view: length, both ends and the source kind.
+fn text_fingerprint(source: &str, from_html: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    from_html.hash(&mut h);
+    source.len().hash(&mut h);
+    source.as_bytes().get(..256).hash(&mut h);
+    source.as_bytes().get(source.len().saturating_sub(256)..).hash(&mut h);
+    h.finish()
+}
+
 /// Plain text as simple HTML for the native text view: lines kept, links clickable.
 fn plain_text_html(text: &str) -> String {
     fn escape(s: &str) -> String {
@@ -1884,6 +2015,20 @@ fn email_paper(body: impl IntoElement, appearance: EmailBodyAppearance, cx: &App
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_text_prefers_a_real_text_part_and_falls_back_to_html() {
+        use overlook_core::Body;
+        let body = |text: Option<&str>, html: Option<&str>| Body { text: text.map(str::to_owned), html: html.map(str::to_owned) };
+        assert_eq!(super::native_text_source(&body(Some("Hi"), Some("<p>Hi</p>"))), ("Hi", false));
+        // A blank text part (common in HTML-first mail) is not "the message".
+        assert_eq!(super::native_text_source(&body(Some(" \r\n "), Some("<p>Hi</p>"))), ("<p>Hi</p>", true));
+        assert_eq!(super::native_text_source(&body(None, Some("<p>Hi</p>"))), ("<p>Hi</p>", true));
+        assert_eq!(super::native_text_source(&body(None, None)), ("", true));
+        // The cached view is keyed by source kind as well as content.
+        assert_ne!(super::text_fingerprint("same", false), super::text_fingerprint("same", true));
+        assert_ne!(super::text_fingerprint("one", false), super::text_fingerprint("two", false));
+    }
+
     #[test]
     fn split_extension_pins_the_real_extension() {
         assert_eq!(super::split_extension("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt"), ("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", ".txt"));
