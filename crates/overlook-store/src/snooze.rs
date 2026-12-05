@@ -1,6 +1,6 @@
 //! Device-local email snooze storage and wakeup logic.
 
-use crate::{load_messages_with, Result, Store, StoreError};
+use crate::{apply_queued_change_tx, load_messages_with, LocalChange, Result, Store, StoreError};
 use overlook_core::snooze::{build_snooze_baseline, is_new_inbound_reply};
 use overlook_core::time::{now, Timestamp};
 use overlook_core::*;
@@ -182,6 +182,34 @@ pub(crate) fn clear_snoozes_without_inbox_tx(
     Ok(removed)
 }
 
+/// Puts a conversation whose snooze ended back in the Inbox when none of its messages is
+/// there (it was snoozed from Archive, Sent or a folder): its latest message outside Trash
+/// and Spam gets the Inbox label, as a queued change so the server follows.
+fn return_to_inbox_tx(tx: &Connection, account: &AccountId, conversation: &ConversationId, ts: Timestamp) -> Result<()> {
+    let Some(inbox) = label_id_of_kind_tx(tx, account, LabelKind::Inbox)? else {
+        return Ok(());
+    };
+    let trash = label_id_of_kind_tx(tx, account, LabelKind::Trash)?;
+    let spam = label_id_of_kind_tx(tx, account, LabelKind::Spam)?;
+    let msgs = load_messages_with(
+        tx,
+        "WHERE m.account_id=?1 AND m.conversation_id=?2",
+        params![account.0, conversation.0],
+        false,
+    )?;
+    if msgs.iter().any(|m| m.has_label(&inbox)) {
+        return Ok(());
+    }
+    let latest = msgs
+        .iter()
+        .filter(|m| ![&trash, &spam].into_iter().flatten().any(|l| m.has_label(l)))
+        .max_by_key(|m| m.date);
+    if let Some(latest) = latest {
+        apply_queued_change_tx(tx, account, LocalChange::AddLabel { message_ids: vec![latest.id.clone()], label_id: inbox }, ts)?;
+    }
+    Ok(())
+}
+
 /// Removes snoozes whose conversation has no messages left on this device (after server delete).
 pub(crate) fn prune_empty_snoozes_tx(
     tx: &Connection,
@@ -294,11 +322,14 @@ impl Store {
         account: &AccountId,
         conversation: &ConversationId,
     ) -> Result<bool> {
-        self.with_conn(|c| {
-            let n = c.execute(
+        self.with_tx(|tx| {
+            let n = tx.execute(
                 "DELETE FROM conversation_snoozes WHERE account_id=?1 AND conversation_id=?2",
                 params![account.0, conversation.0],
             )?;
+            if n > 0 {
+                return_to_inbox_tx(tx, account, conversation, now())?;
+            }
             Ok(n > 0)
         })
     }
@@ -337,7 +368,8 @@ impl Store {
     }
 
     /// Wakes every snooze whose `wake_at <= now_ms` by atomically deleting its row and
-    /// returning the awakened snoozes. Each snooze wakes at most once.
+    /// returning the awakened snoozes. Each snooze wakes at most once, and its conversation
+    /// returns to the Inbox if no message of it is there.
     pub fn wake_due_snoozes(&self, now_ms: Timestamp) -> Result<Vec<ConversationSnooze>> {
         self.with_tx(|tx| {
             let mut stmt = tx.prepare_cached(
@@ -352,6 +384,9 @@ impl Store {
             drop(stmt);
             if !due.is_empty() {
                 tx.execute("DELETE FROM conversation_snoozes WHERE wake_at <= ?1", [now_ms])?;
+            }
+            for snooze in &due {
+                return_to_inbox_tx(tx, &snooze.account_id, &snooze.conversation_id, now_ms)?;
             }
             Ok(due)
         })
@@ -571,6 +606,53 @@ mod tests {
         store.snooze_conversation_at(&b.id, &ConversationId::from("conv-del"), 9000, 3000).unwrap();
         store.apply_change(&b.id, LocalChange::DeleteForever { message_ids: vec![MessageId::from("b-m2")], folder: None }).unwrap();
         assert!(store.snooze_for(&b.id, &ConversationId::from("conv-del")).unwrap().is_none(), "delete forever clears snooze");
+    }
+
+    #[test]
+    fn snoozed_archived_or_sent_only_conversation_returns_to_inbox_through_the_server() {
+        let store = Store::open_in_memory().unwrap();
+        let acct = setup_account(&store, "acct-a", "a@example.com");
+        let inbox_view = MailboxView::Kind(LabelKind::Inbox);
+        let inbox = LabelId::from("acct-a:inbox");
+        store
+            .upsert_messages(&[
+                // Archived: no label left but the user's folder.
+                make_msg(&acct, "arch-1", "archived", 1000, false, None, &["work"]),
+                make_msg(&acct, "arch-2", "archived", 1500, false, None, &["work"]),
+                make_msg(&acct, "arch-3", "archived", 1800, false, None, &["trash"]),
+                // Only something the user sent.
+                make_msg(&acct, "sent-1", "sent-only", 1200, true, None, &["sent"]),
+                // Already in the Inbox.
+                make_msg(&acct, "in-1", "in-inbox", 1300, false, None, &["inbox"]),
+            ])
+            .unwrap();
+        for conv in ["archived", "sent-only", "in-inbox"] {
+            store.snooze_conversation_at(&acct.id, &ConversationId::from(conv), 5000, 2000).unwrap();
+        }
+
+        // Waking puts the latest message outside Trash in the Inbox and queues it for the server.
+        assert_eq!(store.wake_due_snoozes(5000).unwrap().len(), 3);
+        let mut shown: Vec<String> = store.conversations(&acct.id, "a@example.com", &inbox_view, ListFilter::All, None).unwrap().into_iter().map(|c| c.id.0).collect();
+        shown.sort();
+        assert_eq!(shown, ["archived", "in-inbox", "sent-only"]);
+        assert!(store.message(&MessageId::from("arch-2")).unwrap().unwrap().has_label(&inbox));
+        assert!(!store.message(&MessageId::from("arch-1")).unwrap().unwrap().has_label(&inbox));
+        assert!(!store.message(&MessageId::from("arch-3")).unwrap().unwrap().has_label(&inbox));
+        let queued: Vec<OperationKind> = store.pending_operations(&acct.id).unwrap().into_iter().map(|op| op.kind).collect();
+        assert_eq!(
+            queued,
+            [
+                OperationKind::AddLabel { message_ids: vec![MessageId::from("arch-2")], label_id: inbox.clone() },
+                OperationKind::AddLabel { message_ids: vec![MessageId::from("sent-1")], label_id: inbox.clone() },
+            ]
+        );
+
+        // Cancelling a snooze ("Unsnooze") does the same.
+        store.upsert_messages(&[make_msg(&acct, "late-1", "late", 1000, false, None, &["work"])]).unwrap();
+        store.snooze_conversation_at(&acct.id, &ConversationId::from("late"), 9000, 2000).unwrap();
+        assert!(store.cancel_snooze(&acct.id, &ConversationId::from("late")).unwrap());
+        assert!(store.message(&MessageId::from("late-1")).unwrap().unwrap().has_label(&inbox));
+        assert_eq!(store.pending_operations(&acct.id).unwrap().len(), 3);
     }
 
     #[test]
