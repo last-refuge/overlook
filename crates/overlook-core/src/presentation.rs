@@ -88,7 +88,6 @@ pub(super) fn visible_document(html: &str) -> RcDom {
     visible_document_bounded(html).unwrap_or_default()
 }
 
-/// [`visible_document`], or `None` when the HTML is beyond the parser's limits.
 pub(super) fn visible_document_bounded(html: &str) -> Option<RcDom> {
     fn prune(root: &Handle) {
         let mut stack = vec![(root.clone(), 0usize)];

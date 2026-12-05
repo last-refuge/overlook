@@ -105,8 +105,7 @@ impl MailWindow {
         let mut active = std::collections::HashSet::new();
         let reserved = self.composer.as_ref().map_or(0, |c| usize::from(c.preview) + usize::from(c.quote_shown));
         let reading = self.outbox_selected.is_none() && (self.composer.is_none() || self.composer_is_inline());
-        // Plain-text reading keeps no browser for messages, in every window: each window's next
-        // render drops them (and their Chromium processes), whichever window changed the mode.
+        // Also releases other windows' reading browsers when another window enables plain text.
         if let Some(summary) = self.active_summary().filter(|_| reading && !self.reading_plain_text()) {
             active.insert(format!("message-{}", summary.latest_message_id));
             if let Some(source) = self.composer.as_ref().and_then(|c| c.draft.in_reply_to.as_ref()).filter(|id| self.expanded.contains(id)) {
@@ -380,20 +379,11 @@ impl MailWindow {
         }
     }
 
-    /// A message drawn natively as plain text: no browser process, nothing to wait for.
-    /// A message without HTML shows its text at once. One with HTML shows its text part (or
-    /// snippet) at once while the background picks what to keep (see
-    /// [`overlook_core::sanitize::reading_text`]): the sender's own text, text converted from
-    /// the HTML with link targets kept, or, past the parser's limits, the snippet with a note.
-    /// Memoized per message so `render()` does not rebuild it every frame.
     fn native_text_body(&self, m: &Message, appearance: EmailBodyAppearance, cx: &mut Context<Self>) -> AnyElement {
         let text = m.body.text.as_deref().filter(|t| !t.trim().is_empty());
         let fp = body_fingerprint(&m.body);
         let cached = self.plain_text_html_cache.borrow().get(&m.id).filter(|view| view.fp == fp).cloned();
         let view = cached.unwrap_or_else(|| {
-            // Built once per body: it is cached at once (as the final view without HTML, or
-            // until the background replaces it), so later frames reuse it instead of
-            // rebuilding the text and copying the body again.
             let interim = NativeText::new(fp, text.unwrap_or(&m.snippet), false);
             self.plain_text_html_cache.borrow_mut().insert(m.id.clone(), interim.clone());
             if let Some(html) = m.body.html.as_deref() {
@@ -424,9 +414,6 @@ impl MailWindow {
         email_paper(content, appearance, cx).into_any_element()
     }
 
-    /// Picks and converts a message's reading text in the background (a full, bounded HTML5
-    /// parse is too slow for a frame) and caches it for `native_text_body`. Deduplicated per
-    /// message.
     fn convert_html_text(&self, id: &MessageId, fp: u64, text: Option<&str>, html: &str, snippet: &str, cx: &mut Context<Self>) {
         // Checked before anything is copied: the body may be megabytes.
         if self.plain_text_converting.borrow().get(id) == Some(&fp) {
@@ -457,8 +444,6 @@ impl MailWindow {
         .detach();
     }
 
-    /// Received messages are drawn as native plain text: by the user's choice, or because no
-    /// browser engine was found (then with an explicit banner, never silently).
     pub(super) fn reading_plain_text(&self) -> bool {
         self.prefs.prefer_plain_text || !crate::browser_engine::browser_available()
     }
@@ -598,8 +583,6 @@ impl MailWindow {
                     })
                     .when(newest.is_some(), |d| {
                         let plain = self.prefs.prefer_plain_text;
-                        // Without a browser, plain text is all there is: say so rather than offer a
-                        // switch that changes nothing.
                         let forced = !plain && !crate::browser_engine::browser_available();
                         let label = if forced {
                             "Plain text: no Chromium-based browser was found"
@@ -1070,7 +1053,6 @@ impl MailWindow {
                 )
             })
             .when(plain_text && m.body.html.is_some(), |d| {
-                // Never a silent switch: say why formatting is missing and how to get it back.
                 let missing = !self.prefs.prefer_plain_text;
                 let text = if !missing {
                     "Shown as plain text. Formatting, images and layout are not displayed."
@@ -1859,14 +1841,11 @@ fn placeholder_text(source: &str) -> String {
     out
 }
 
-/// A message's native text view, cached by [`body_fingerprint`].
 #[derive(Clone)]
 pub(super) struct NativeText {
     fp: u64,
-    /// `plain_text_html` of the text shown.
     html: SharedString,
     has_content: bool,
-    /// The HTML was beyond the parser's limits: only the snippet is shown, with a note.
     too_large: bool,
 }
 
@@ -1876,7 +1855,6 @@ impl NativeText {
     }
 }
 
-/// Cheap per-frame identity for a message body: each part's presence, length and both ends.
 fn body_fingerprint(body: &Body) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1907,7 +1885,6 @@ fn plain_text_html(text: &str) -> String {
                 if j > 0 {
                     out.push(' ');
                 }
-                // Opening and closing punctuation stay outside the link: "(https://…)".
                 let inner = word.trim_start_matches(['(', '<', '[', '"', '\'']);
                 let lead = &word[..word.len() - inner.len()];
                 let bare = inner.trim_end_matches(['.', ',', ')', ';', ':', '!', '?', '>', ']', '"', '\'']);
@@ -2055,7 +2032,6 @@ mod tests {
         let html = super::plain_text_html("Reset password (https://example.test/reset?token=a&b=1). Or <https://example.test/>");
         assert!(html.contains(r#"(<a href="https://example.test/reset?token=a&amp;b=1">https://example.test/reset?token=a&amp;b=1</a>)."#), "{html}");
         assert!(html.contains(r#"&lt;<a href="https://example.test/">https://example.test/</a>&gt;"#), "{html}");
-        // Markup in text stays text.
         assert!(super::plain_text_html("<b>(https://x.test/\"><img>)").contains("&lt;b&gt;"));
     }
 

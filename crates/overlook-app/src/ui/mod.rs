@@ -815,11 +815,8 @@ pub struct MailWindow {
     downloaded_attachments: HashSet<AttachmentId>,
     attachment_presence_gen: u64,
     /// Cached plain-text HTML per message in the open thread.
-    /// Native text views by message (see `reader::NativeText`).
     plain_text_html_cache: std::cell::RefCell<HashMap<MessageId, reader::NativeText>>,
-    /// HTML bodies being converted to text in the background, by source fingerprint.
     plain_text_converting: std::cell::RefCell<HashMap<MessageId, u64>>,
-    /// The last Retry on the missing-browser banner still found no browser.
     browser_retry_missed: bool,
     /// The message whose sender's contact card is open.
     /// The name whose card is pinned under a message header: the message and the lower-cased
@@ -1411,8 +1408,6 @@ impl MailWindow {
         // hidden: see `browser_engine::set_prewarm`).
         crate::browser_engine::set_plain_text_only(this.prefs.prefer_plain_text);
         crate::browser_engine::prewarm();
-        // Find the browser off the UI thread, then look again every 30 seconds while none is
-        // found, so installing one brings formatted mail back without a restart.
         cx.spawn(async move |this, cx| loop {
             let found = cx.background_spawn(async { crate::browser_engine::detect_browser() }).await;
             if this.update(cx, |this, cx| {

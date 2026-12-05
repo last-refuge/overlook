@@ -88,9 +88,7 @@ static POOL_STARTED: std::sync::Once = std::sync::Once::new();
 /// spare Chromium is only memory), and in tests that count live processes.
 static POOL_PAUSED: AtomicBool = AtomicBool::new(false);
 
-/// Set while the user reads mail as plain text: nothing is opened in the browser, so a spare
-/// Chromium is only memory. Kept apart from [`POOL_PAUSED`] so showing a window again does
-/// not undo the preference.
+// Separate from POOL_PAUSED so showing a window again does not undo plain-text reading.
 static POOL_PLAIN_TEXT: AtomicBool = AtomicBool::new(false);
 
 fn pool_paused() -> bool {
@@ -102,7 +100,6 @@ pub fn set_prewarm(on: bool) {
     set_pool_flag(&POOL_PAUSED, !on);
 }
 
-/// Stops keeping spare Chromium processes while messages are read as plain text.
 pub fn set_plain_text_only(on: bool) {
     set_pool_flag(&POOL_PLAIN_TEXT, on);
 }
@@ -341,8 +338,6 @@ enum Input {
     ContextMenu { x: f64, y: f64, request_id: u64 },
 }
 
-/// Executable names of Chromium-based browsers, searched on PATH in this order. Any of them
-/// speaks the DevTools protocol over `--remote-debugging-pipe` and runs `--headless=new`.
 const BROWSER_NAMES: &[&str] = &[
     "chromium",
     "chromium-browser",
@@ -357,8 +352,6 @@ const BROWSER_NAMES: &[&str] = &[
     "vivaldi-stable",
 ];
 
-/// macOS app bundles (`<name>.app/Contents/MacOS/<name>`), searched in `/Applications`, then
-/// `~/Applications`.
 #[cfg(target_os = "macos")]
 const BROWSER_BUNDLES: &[&str] = &["Chromium", "Google Chrome", "Brave Browser", "Microsoft Edge", "Vivaldi"];
 
@@ -374,10 +367,7 @@ fn chromium_executable() -> Option<PathBuf> {
     find_browser(std::env::var_os("OVERLOOK_BROWSER_BIN"), std::env::var_os("PATH"), &app_dirs, bundles)
 }
 
-/// `OVERLOOK_BROWSER_BIN` wins outright (even when it names a missing file, so a typo is not
-/// silently replaced by another browser); then [`BROWSER_NAMES`] on PATH; then app bundles.
-/// Only absolute PATH entries are searched: an empty or relative entry would otherwise run a
-/// same-named file from whatever directory Overlook was started in.
+// Only absolute PATH entries: an empty or relative one would run a file from the working directory.
 fn find_browser(
     override_bin: Option<std::ffi::OsString>,
     path_var: Option<std::ffi::OsString>,
@@ -385,7 +375,7 @@ fn find_browser(
     bundles: &[&str],
 ) -> Option<PathBuf> {
     if let Some(path) = override_bin {
-        // Absolute only: a bare name would be checked here but resolved through PATH at launch.
+        // A bare name would be checked here but resolved through PATH at launch.
         let path = PathBuf::from(path);
         return (path.is_absolute() && is_executable(&path)).then_some(path);
     }
@@ -408,28 +398,21 @@ fn find_browser(
     None
 }
 
-/// A regular file (after symlinks) with an execute bit: a stray non-executable file of the
-/// same name must not hide a real browser later on PATH.
 fn is_executable(path: &std::path::Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-/// What the last [`detect_browser`] saw, or unknown before the first one.
 static BROWSER_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(BROWSER_UNKNOWN);
 const BROWSER_UNKNOWN: u8 = 0;
 const BROWSER_FOUND: u8 = 1;
 const BROWSER_MISSING: u8 = 2;
 
-/// Whether a Chromium-based browser was found. Never touches the filesystem, so the reader
-/// can ask on every frame; [`detect_browser`] (run off the UI thread) updates the answer.
-/// Before the first detection it assumes one is present: a launch then reports a missing
-/// browser itself.
+/// Never touches the filesystem; called on every frame.
 pub fn browser_available() -> bool {
     BROWSER_STATE.load(Ordering::Acquire) != BROWSER_MISSING
 }
 
-/// Looks for a browser now and records the result. Touches the filesystem (PATH and app
-/// folders, possibly on network mounts): call it off the UI thread.
+/// Touches the filesystem (possibly network mounts): call it off the UI thread.
 pub fn detect_browser() -> bool {
     let found = chromium_executable().is_some();
     BROWSER_STATE.store(if found { BROWSER_FOUND } else { BROWSER_MISSING }, Ordering::Release);
@@ -2404,16 +2387,12 @@ mod tests {
         let bin = root.path().join("bin");
         let path_var = Some(bin.clone().into_os_string());
         assert_eq!(find_browser(None, path_var.clone(), &[], &[]), None);
-        // Brave alone is enough (the case behind issue #73).
         let brave = make("bin/brave-browser");
         assert_eq!(find_browser(None, path_var.clone(), &[], &[]), Some(brave.clone()));
-        // Chromium itself is still preferred when both are installed.
         let chromium = make("bin/chromium");
         assert_eq!(find_browser(None, path_var.clone(), &[], &[]), Some(chromium));
-        // An explicit override wins, and a missing override is reported rather than replaced.
         assert_eq!(find_browser(Some(brave.clone().into_os_string()), path_var.clone(), &[], &[]), Some(brave));
         assert_eq!(find_browser(Some(root.path().join("nope").into_os_string()), path_var, &[], &[]), None);
-        // macOS bundles, e.g. /Applications/Brave Browser.app, when nothing is on PATH.
         let apps = root.path().join("Applications");
         let bundle = make("Applications/Brave Browser.app/Contents/MacOS/Brave Browser");
         assert_eq!(find_browser(None, None, &[apps], &["Google Chrome", "Brave Browser"]), Some(bundle));
@@ -2430,19 +2409,15 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
             path
         };
-        // A non-executable `chromium` earlier on PATH does not hide a real browser later on it.
         write("first/chromium", 0o644);
         let real = write("second/chromium", 0o755);
         let path_var = std::env::join_paths([root.path().join("first"), root.path().join("second")]).unwrap();
         assert_eq!(find_browser(None, Some(path_var), &[], &[]), Some(real.clone()));
-        // Empty and relative PATH entries are never searched (they mean the working directory).
         let relative = std::env::join_paths(["", ".", "second"]).unwrap();
         assert_eq!(find_browser(None, Some(relative), &[], &[]), None);
-        // The override must be an absolute path to an executable.
         assert_eq!(find_browser(Some("chromium".into()), None, &[], &[]), None);
         assert_eq!(find_browser(Some(root.path().join("first/chromium").into_os_string()), None, &[], &[]), None);
         assert_eq!(find_browser(Some(real.clone().into_os_string()), None, &[], &[]), Some(real));
-        // Relative app folders are ignored too.
         assert_eq!(find_browser(None, None, &[PathBuf::from("Applications")], &["Chromium"]), None);
     }
 
@@ -2454,11 +2429,9 @@ mod tests {
         assert!(!pool_paused());
         set_plain_text_only(true);
         assert!(pool_paused());
-        // Showing a window again does not undo plain-text reading…
         set_prewarm(false);
         set_prewarm(true);
         assert!(pool_paused());
-        // …and leaving plain-text reading does not unpause a hidden app.
         set_prewarm(false);
         set_plain_text_only(false);
         assert!(pool_paused());

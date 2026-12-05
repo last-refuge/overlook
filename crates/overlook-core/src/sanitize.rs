@@ -584,22 +584,17 @@ pub fn html_to_text(html: &str) -> String {
     render_html_to_text(&dom.document)
 }
 
-/// What to show when a message with HTML is read as plain text (no browser engine).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadingText {
-    /// The sender's own text/plain part: show it as written.
     Authored,
-    /// Text converted from the HTML. An http(s) or mailto link keeps its target after its
-    /// label, as `label (https://…)`, unless the label already shows it: text cannot carry a
-    /// hidden target, and showing the real one also exposes a label posing as another address.
+    /// Links keep their target after the label: text cannot carry a hidden target, and it
+    /// exposes a label posing as another address.
     Converted(String),
-    /// The HTML is beyond the parser's limits and there is no authored text to show instead.
     TooLarge,
 }
 
-/// Chooses the plain text for reading a message with HTML. A text part is kept as written
-/// unless it is only [`html_to_text`] of the HTML (as stored for HTML-only mail), which has
-/// lost every link: then the HTML is converted again with link targets kept.
+/// Text stored for HTML-only mail is `html_to_text` of the HTML, which has lost every link,
+/// so it is converted again rather than shown.
 pub fn reading_text(text: Option<&str>, html: &str) -> ReadingText {
     let authored = text.filter(|t| !t.trim().is_empty());
     let Some(dom) = presentation::visible_document_bounded(html) else {
@@ -614,9 +609,6 @@ pub fn reading_text(text: Option<&str>, html: &str) -> ReadingText {
 }
 
 
-/// The target a reader should see for a link, or `None` for anything that is not a plain
-/// http(s) URL or mail address (scripts, data, files, relative paths, oversized or
-/// whitespace-bearing values).
 fn readable_link_target(href: &str) -> Option<&str> {
     let href = href.trim();
     if href.len() > 2048 || href.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -624,7 +616,6 @@ fn readable_link_target(href: &str) -> Option<&str> {
     }
     let scheme = href.split_once(':').map(|(scheme, _)| scheme.to_ascii_lowercase());
     match scheme.as_deref() {
-        // A host must follow: `https://` alone or `https:///path` is not a link.
         Some("http" | "https") => href
             .split_once("://")
             .is_some_and(|(_, rest)| !rest.is_empty() && !rest.starts_with('/'))
@@ -723,7 +714,6 @@ fn render_text(root: &Handle, links: bool) -> String {
                             if !out.is_empty() && !out.ends_with([' ', '\n']) {
                                 out.push(' ');
                             }
-                            // An image or empty link is only its target; a labeled one adds it.
                             if empty {
                                 out.push_str(target);
                             } else {
@@ -864,13 +854,9 @@ mod tests {
             converted(r#"<p>Hi.</p><p><a href="https://example.test/reset?token=abc">Reset password</a></p>"#),
             "Hi.\n\nReset password (https://example.test/reset?token=abc)"
         );
-        // Already written out: not repeated.
         assert_eq!(converted(r#"<a href="https://example.test/a">https://example.test/a</a>"#), "https://example.test/a");
-        // An image link is its target.
         assert_eq!(converted(r#"Logo<a href="https://example.test/"><img src="cid:x"></a>"#), "Logo https://example.test/");
-        // Mail links show the address, without query parameters.
         assert_eq!(converted(r#"<a href="mailto:help@example.test?subject=Hi">Write to us</a>"#), "Write to us (help@example.test)");
-        // A label posing as another address shows where it really goes.
         assert_eq!(
             converted(r#"<a href="https://evil.test/login">https://bank.test/login</a>"#),
             "https://bank.test/login (https://evil.test/login)"
@@ -888,14 +874,11 @@ mod tests {
     #[test]
     fn reading_text_keeps_authored_text_and_replaces_derived_text() {
         let html = r#"<p>See <a href="https://example.test/doc">the document</a>.</p>"#;
-        // Stored for HTML-only mail: `html_to_text` of the HTML, with the link lost.
         let derived = super::html_to_text(html);
         assert_eq!(derived, "See the document.");
         assert_eq!(reading_text(Some(&derived), html), ReadingText::Converted("See the document (https://example.test/doc).".into()));
         assert_eq!(reading_text(Some("  \n"), html), ReadingText::Converted("See the document (https://example.test/doc).".into()));
-        // The sender's own text part is shown as written.
         assert_eq!(reading_text(Some("See https://example.test/doc"), html), ReadingText::Authored);
-        // Plain `html_to_text` (search, snippets, stored text) is unchanged.
         assert!(!super::html_to_text(html).contains("https://"));
     }
 

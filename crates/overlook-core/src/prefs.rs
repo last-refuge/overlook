@@ -264,11 +264,8 @@ pub struct Prefs {
     // Mail
     pub show_avatars: bool,
     pub show_previews: bool,
-    /// Keep message bodies on light paper even when the app's theme is dark. Off by default:
-    /// bodies match the theme. (Replaces the opt-in `dark_message_body`, which is ignored when
-    /// read, so every user starts matching the theme once.)
+    /// Replaces the opt-in `dark_message_body`, so every user starts matching the theme once.
     pub light_message_body: bool,
-    /// Read received messages as plain text, natively, without starting a browser engine.
     pub prefer_plain_text: bool,
     pub mark_as_read: MarkAsRead,
     pub mark_as_read_delay_secs: u32,
@@ -509,8 +506,6 @@ mod tests {
 
     #[test]
     fn message_bodies_match_the_theme_even_for_older_prefs() {
-        // Older prefs saved the opt-in `dark_message_body`, usually as false: it no longer
-        // applies, so those users now see bodies in the theme's colors too.
         for old in [r#"{"dark_message_body":false}"#, r#"{"dark_message_body":true}"#] {
             assert!(!serde_json::from_str::<Prefs>(old).unwrap().light_message_body, "{old}");
         }

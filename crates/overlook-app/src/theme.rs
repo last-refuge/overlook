@@ -697,18 +697,14 @@ mod tests {
     fn message_bodies_follow_the_theme_unless_light_paper_is_chosen() {
         let light = Palette::for_theme(ResolvedTheme::Light);
         let dark = Palette::for_theme(ResolvedTheme::Dark);
-        // Matching the theme: light paper in a light theme, the theme's own colors in a dark one.
         let on_light = light.email_body_appearance(true);
         assert_eq!((on_light.dark, on_light.paper, on_light.ink), (false, EMAIL_PAPER, EMAIL_INK));
         let on_dark = dark.email_body_appearance(true);
         assert!(on_dark.dark);
         assert_eq!(on_dark.paper, color_rgb(dark.message_surface()));
         assert_eq!(on_dark.ink, color_rgb(dark.foreground));
-        // Switching theme changes the appearance, which is part of every prepared document's
-        // key: open message views are prepared again and reloaded in the new colors.
         assert_ne!(on_light, on_dark);
         assert_eq!(on_dark.dark_paper(), Some(on_dark.paper));
-        // "Always light paper" keeps the light body whatever the theme.
         assert_eq!(dark.email_body_appearance(false), on_light);
     }
 
