@@ -131,9 +131,14 @@ result.
 
 ### Explicit plain-text fallback
 
-When no browser is found, received messages stay readable. Overlook shows the message's
-text/plain part, or text converted from its HTML when it has none, drawn natively. HTML is
-converted in the background, with the message snippet shown meanwhile. A banner on every
+When no browser is found, received messages stay readable, drawn natively as plain text.
+A sender's own text/plain part is shown as written. Otherwise, including when the stored
+text is only the HTML's text with its links lost, the HTML is converted again in the
+background (the text part or snippet shows meanwhile). In that conversion an http(s) or
+mailto link keeps its target after its label, as `Reset password (https://…)`, unless
+the label already shows it. Scripts, data, file and relative targets are dropped. HTML
+beyond the parser's limits (4 MiB or 50,000 tags) shows the snippet with a note that the
+message is too large to show as plain text, never a blank body. A banner on every
 message with HTML says this is a simplified view because no Chromium-based browser was
 found. It explains how to install one or set `OVERLOOK_BROWSER_BIN`, and offers **Retry**,
 which looks for a browser again and says so if there is still none. The reading pane's

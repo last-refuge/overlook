@@ -380,55 +380,72 @@ impl MailWindow {
         }
     }
 
-    /// A message drawn natively as plain text: no browser process, nothing to wait for. Uses the
-    /// text/plain part, or text converted from the HTML part when there is none (plain-text
-    /// reading, or no browser engine). Memoized per message so `render()` does not rebuild it
-    /// every frame; HTML is converted off the UI thread, showing the snippet meanwhile.
+    /// A message drawn natively as plain text: no browser process, nothing to wait for.
+    /// A message without HTML shows its text at once. One with HTML shows its text part (or
+    /// snippet) at once while the background picks what to keep (see
+    /// [`overlook_core::sanitize::reading_text`]): the sender's own text, text converted from
+    /// the HTML with link targets kept, or, past the parser's limits, the snippet with a note.
+    /// Memoized per message so `render()` does not rebuild it every frame.
     fn native_text_body(&self, m: &Message, appearance: EmailBodyAppearance, cx: &mut Context<Self>) -> AnyElement {
-        let (source, from_html) = native_text_source(&m.body);
-        let fp = text_fingerprint(source, from_html);
-        let cached = self.plain_text_html_cache.borrow().get(&m.id).filter(|(old, _, _)| *old == fp).map(|(_, html, has)| (html.clone(), *has));
-        let (html, has_content) = match cached {
-            Some(hit) => hit,
-            None if !from_html => {
-                let built: SharedString = plain_text_html(source).into();
-                self.plain_text_html_cache.borrow_mut().insert(m.id.clone(), (fp, built.clone(), true));
-                (built, true)
+        let text = m.body.text.as_deref().filter(|t| !t.trim().is_empty());
+        let fp = body_fingerprint(&m.body);
+        let cached = self.plain_text_html_cache.borrow().get(&m.id).filter(|view| view.fp == fp).cloned();
+        let view = cached.unwrap_or_else(|| {
+            let interim = NativeText::new(fp, text.unwrap_or(&m.snippet), false);
+            match m.body.html.as_deref() {
+                Some(html) => self.convert_html_text(m.id.clone(), fp, text.map(str::to_owned), html.to_owned(), m.snippet.clone(), cx),
+                None => {
+                    self.plain_text_html_cache.borrow_mut().insert(m.id.clone(), interim.clone());
+                }
             }
-            None => {
-                self.convert_html_text(m.id.clone(), fp, source.to_owned(), cx);
-                (plain_text_html(&m.snippet).into(), !m.snippet.trim().is_empty())
-            }
-        };
+            interim
+        });
         let body = NativeTextBody {
             id: SharedString::from(format!("text-{}", m.id)),
-            html,
-            has_content,
+            html: view.html,
+            has_content: view.has_content,
             font_family: SharedString::from(self.prefs.fonts.effective_native_reading_family().to_owned()),
             font_size: self.prefs.fonts.native_reading_size(),
             appearance,
         };
-        email_paper(body, appearance, cx).into_any_element()
+        let content = v_flex()
+            .when(view.too_large, |d| {
+                d.child(
+                    div()
+                        .px(px(8.))
+                        .pt(px(8.))
+                        .text_size(crate::ui::ui_px(12.))
+                        .opacity(0.75)
+                        .child("This message is too large to show as plain text, so only its preview is shown."),
+                )
+            })
+            .child(body);
+        email_paper(content, appearance, cx).into_any_element()
     }
 
-    /// Converts untrusted HTML to plain text in the background (a full, bounded HTML5 parse is
-    /// too slow for a frame) and caches it for `native_text_body`. Deduplicated per message.
-    fn convert_html_text(&self, id: MessageId, fp: u64, html: String, cx: &mut Context<Self>) {
+    /// Picks and converts a message's reading text in the background (a full, bounded HTML5
+    /// parse is too slow for a frame) and caches it for `native_text_body`. Deduplicated per
+    /// message.
+    fn convert_html_text(&self, id: MessageId, fp: u64, text: Option<String>, html: String, snippet: String, cx: &mut Context<Self>) {
         if self.plain_text_converting.borrow().get(&id) == Some(&fp) {
             return;
         }
         self.plain_text_converting.borrow_mut().insert(id.clone(), fp);
         cx.spawn(async move |this, cx| {
-            let (built, has_content) = cx
+            let view = cx
                 .background_spawn(async move {
-                    let text = overlook_core::sanitize::html_to_text(&html);
-                    (plain_text_html(&text), !text.trim().is_empty())
+                    use overlook_core::sanitize::{reading_text, ReadingText};
+                    match reading_text(text.as_deref(), &html) {
+                        ReadingText::Authored => NativeText::new(fp, text.as_deref().unwrap_or_default(), false),
+                        ReadingText::Converted(converted) => NativeText::new(fp, &converted, false),
+                        ReadingText::TooLarge => NativeText::new(fp, &snippet, true),
+                    }
                 })
                 .await;
             this.update(cx, |this, cx| {
                 if this.plain_text_converting.borrow().get(&id) == Some(&fp) {
                     this.plain_text_converting.borrow_mut().remove(&id);
-                    this.plain_text_html_cache.borrow_mut().insert(id, (fp, built.into(), has_content));
+                    this.plain_text_html_cache.borrow_mut().insert(id, view);
                     cx.notify();
                 }
             })
@@ -1839,23 +1856,35 @@ fn placeholder_text(source: &str) -> String {
     out
 }
 
-/// What a message's native text view shows: its text/plain part when that has any text,
-/// otherwise its HTML part (`true`: to be converted to text).
-fn native_text_source(body: &Body) -> (&str, bool) {
-    match body.text.as_deref().filter(|t| !t.trim().is_empty()) {
-        Some(text) => (text, false),
-        None => (body.html.as_deref().unwrap_or_default(), true),
+/// A message's native text view, cached by [`body_fingerprint`].
+#[derive(Clone)]
+pub(super) struct NativeText {
+    fp: u64,
+    /// `plain_text_html` of the text shown.
+    html: SharedString,
+    has_content: bool,
+    /// The HTML was beyond the parser's limits: only the snippet is shown, with a note.
+    too_large: bool,
+}
+
+impl NativeText {
+    fn new(fp: u64, text: &str, too_large: bool) -> Self {
+        Self { fp, html: plain_text_html(text).into(), has_content: !text.trim().is_empty(), too_large }
     }
 }
 
-/// Cheap per-frame identity for a cached text view: length, both ends and the source kind.
-fn text_fingerprint(source: &str, from_html: bool) -> u64 {
+/// Cheap per-frame identity for a message body: each part's presence, length and both ends.
+fn body_fingerprint(body: &Body) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    from_html.hash(&mut h);
-    source.len().hash(&mut h);
-    source.as_bytes().get(..256).hash(&mut h);
-    source.as_bytes().get(source.len().saturating_sub(256)..).hash(&mut h);
+    for part in [&body.text, &body.html] {
+        let part = part.as_deref();
+        part.is_some().hash(&mut h);
+        let part = part.unwrap_or_default();
+        part.len().hash(&mut h);
+        part.as_bytes().get(..256).hash(&mut h);
+        part.as_bytes().get(part.len().saturating_sub(256)..).hash(&mut h);
+    }
     h.finish()
 }
 
@@ -1875,9 +1904,12 @@ fn plain_text_html(text: &str) -> String {
                 if j > 0 {
                     out.push(' ');
                 }
-                let bare = word.trim_end_matches(['.', ',', ')', ';', ':', '!', '?']);
+                // Opening and closing punctuation stay outside the link: "(https://…)".
+                let inner = word.trim_start_matches(['(', '<', '[', '"', '\'']);
+                let lead = &word[..word.len() - inner.len()];
+                let bare = inner.trim_end_matches(['.', ',', ')', ';', ':', '!', '?', '>', ']', '"', '\'']);
                 if bare.starts_with("https://") || bare.starts_with("http://") {
-                    out.push_str(&format!("<a href=\"{0}\">{0}</a>{1}", escape(bare), escape(&word[bare.len()..])));
+                    out.push_str(&format!("{2}<a href=\"{0}\">{0}</a>{1}", escape(bare), escape(&inner[bare.len()..]), escape(lead)));
                 } else {
                     out.push_str(&escape(word));
                 }
@@ -2016,17 +2048,23 @@ fn email_paper(body: impl IntoElement, appearance: EmailBodyAppearance, cx: &App
 #[cfg(test)]
 mod tests {
     #[test]
-    fn native_text_prefers_a_real_text_part_and_falls_back_to_html() {
+    fn plain_text_links_keep_surrounding_punctuation_outside() {
+        let html = super::plain_text_html("Reset password (https://example.test/reset?token=a&b=1). Or <https://example.test/>");
+        assert!(html.contains(r#"(<a href="https://example.test/reset?token=a&amp;b=1">https://example.test/reset?token=a&amp;b=1</a>)."#), "{html}");
+        assert!(html.contains(r#"&lt;<a href="https://example.test/">https://example.test/</a>&gt;"#), "{html}");
+        // Markup in text stays text.
+        assert!(super::plain_text_html("<b>(https://x.test/\"><img>)").contains("&lt;b&gt;"));
+    }
+
+    #[test]
+    fn body_fingerprint_tracks_each_part() {
         use overlook_core::Body;
         let body = |text: Option<&str>, html: Option<&str>| Body { text: text.map(str::to_owned), html: html.map(str::to_owned) };
-        assert_eq!(super::native_text_source(&body(Some("Hi"), Some("<p>Hi</p>"))), ("Hi", false));
-        // A blank text part (common in HTML-first mail) is not "the message".
-        assert_eq!(super::native_text_source(&body(Some(" \r\n "), Some("<p>Hi</p>"))), ("<p>Hi</p>", true));
-        assert_eq!(super::native_text_source(&body(None, Some("<p>Hi</p>"))), ("<p>Hi</p>", true));
-        assert_eq!(super::native_text_source(&body(None, None)), ("", true));
-        // The cached view is keyed by source kind as well as content.
-        assert_ne!(super::text_fingerprint("same", false), super::text_fingerprint("same", true));
-        assert_ne!(super::text_fingerprint("one", false), super::text_fingerprint("two", false));
+        let fp = |b: &Body| super::body_fingerprint(b);
+        assert_eq!(fp(&body(Some("a"), Some("<p>a</p>"))), fp(&body(Some("a"), Some("<p>a</p>"))));
+        assert_ne!(fp(&body(Some("a"), None)), fp(&body(None, Some("a"))));
+        assert_ne!(fp(&body(Some("a"), Some("<p>a</p>"))), fp(&body(Some("a"), Some("<p>b</p>"))));
+        assert_ne!(fp(&body(None, None)), fp(&body(Some(""), None)));
     }
 
     #[test]

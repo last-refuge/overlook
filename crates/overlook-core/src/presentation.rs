@@ -85,6 +85,11 @@ pub(crate) fn serialize_body(dom: &RcDom) -> String {
 
 /// Remove invisible/active subtrees without changing history, links, spacing or tables.
 pub(super) fn visible_document(html: &str) -> RcDom {
+    visible_document_bounded(html).unwrap_or_default()
+}
+
+/// [`visible_document`], or `None` when the HTML is beyond the parser's limits.
+pub(super) fn visible_document_bounded(html: &str) -> Option<RcDom> {
     fn prune(root: &Handle) {
         let mut stack = vec![(root.clone(), 0usize)];
         while let Some((n, depth)) = stack.pop() {
@@ -118,9 +123,9 @@ pub(super) fn visible_document(html: &str) -> RcDom {
             }
         }
     }
-    let dom = document(html);
+    let dom = crate::browser::parse_bounded_document(html)?;
     prune(&dom.document);
-    dom
+    Some(dom)
 }
 
 fn length(value: &str, units: &[(&str, f32, f32)], allow_zero: bool) -> bool {

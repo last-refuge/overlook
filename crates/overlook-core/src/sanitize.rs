@@ -584,7 +584,64 @@ pub fn html_to_text(html: &str) -> String {
     render_html_to_text(&dom.document)
 }
 
+/// What to show when a message with HTML is read as plain text (no browser engine).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadingText {
+    /// The sender's own text/plain part: show it as written.
+    Authored,
+    /// Text converted from the HTML. An http(s) or mailto link keeps its target after its
+    /// label, as `label (https://…)`, unless the label already shows it: text cannot carry a
+    /// hidden target, and showing the real one also exposes a label posing as another address.
+    Converted(String),
+    /// The HTML is beyond the parser's limits and there is no authored text to show instead.
+    TooLarge,
+}
+
+/// Chooses the plain text for reading a message with HTML. A text part is kept as written
+/// unless it is only [`html_to_text`] of the HTML (as stored for HTML-only mail), which has
+/// lost every link: then the HTML is converted again with link targets kept.
+pub fn reading_text(text: Option<&str>, html: &str) -> ReadingText {
+    let authored = text.filter(|t| !t.trim().is_empty());
+    let Some(dom) = presentation::visible_document_bounded(html) else {
+        return if authored.is_some() { ReadingText::Authored } else { ReadingText::TooLarge };
+    };
+    if let Some(text) = authored {
+        if text.trim() != render_text(&dom.document, false).trim() {
+            return ReadingText::Authored;
+        }
+    }
+    ReadingText::Converted(render_text(&dom.document, true))
+}
+
+
+/// The target a reader should see for a link, or `None` for anything that is not a plain
+/// http(s) URL or mail address (scripts, data, files, relative paths, oversized or
+/// whitespace-bearing values).
+fn readable_link_target(href: &str) -> Option<&str> {
+    let href = href.trim();
+    if href.len() > 2048 || href.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let scheme = href.split_once(':').map(|(scheme, _)| scheme.to_ascii_lowercase());
+    match scheme.as_deref() {
+        // A host must follow: `https://` alone or `https:///path` is not a link.
+        Some("http" | "https") => href
+            .split_once("://")
+            .is_some_and(|(_, rest)| !rest.is_empty() && !rest.starts_with('/'))
+            .then_some(href),
+        Some("mailto") => {
+            let address = href[7..].split('?').next().unwrap_or_default();
+            address.contains('@').then_some(address)
+        }
+        _ => None,
+    }
+}
+
 fn render_html_to_text(root: &Handle) -> String {
+    render_text(root, false)
+}
+
+fn render_text(root: &Handle, links: bool) -> String {
     fn boundary(out: &mut String) {
         if !out.is_empty() && !out.ends_with("\n\n") {
             if out.ends_with('\n') {
@@ -594,7 +651,7 @@ fn render_html_to_text(root: &Handle) -> String {
             }
         }
     }
-    fn render(n: &Handle, out: &mut String, pre: bool, depth: usize) {
+    fn render(n: &Handle, out: &mut String, pre: bool, depth: usize, links: bool) {
         if depth > crate::browser::MAX_DOM_DEPTH {
             return;
         }
@@ -653,8 +710,29 @@ fn render_html_to_text(root: &Handle) -> String {
                                 })
                             })
                     });
+                let label_start = out.len();
                 for c in n.children.borrow().iter() {
-                    render(c, out, pre, depth + 1);
+                    render(c, out, pre, depth + 1, links);
+                }
+                if links && local == "a" {
+                    let href = attrs.borrow().iter().find(|a| &*a.name.local == "href").map(|a| a.value.to_string());
+                    if let Some(target) = href.as_deref().and_then(readable_link_target) {
+                        let label = &out[label_start..];
+                        let (shown, empty) = (label.contains(target), label.trim().is_empty());
+                        if empty || !shown {
+                            if !out.is_empty() && !out.ends_with([' ', '\n']) {
+                                out.push(' ');
+                            }
+                            // An image or empty link is only its target; a labeled one adds it.
+                            if empty {
+                                out.push_str(target);
+                            } else {
+                                out.push('(');
+                                out.push_str(target);
+                                out.push(')');
+                            }
+                        }
+                    }
                 }
                 if block {
                     boundary(out);
@@ -665,14 +743,14 @@ fn render_html_to_text(root: &Handle) -> String {
             }
             NodeData::Document => {
                 for c in n.children.borrow().iter() {
-                    render(c, out, pre, depth + 1);
+                    render(c, out, pre, depth + 1, links);
                 }
             }
             _ => {}
         }
     }
     let mut out = String::new();
-    render(root, &mut out, false, 0);
+    render(root, &mut out, false, 0, links);
     out.trim().to_owned()
 }
 
@@ -771,6 +849,63 @@ pub fn escape_html(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{reading_text, ReadingText};
+
+    fn converted(html: &str) -> String {
+        match reading_text(None, html) {
+            ReadingText::Converted(text) => text,
+            other => panic!("{html}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reading_text_keeps_link_targets() {
+        assert_eq!(
+            converted(r#"<p>Hi.</p><p><a href="https://example.test/reset?token=abc">Reset password</a></p>"#),
+            "Hi.\n\nReset password (https://example.test/reset?token=abc)"
+        );
+        // Already written out: not repeated.
+        assert_eq!(converted(r#"<a href="https://example.test/a">https://example.test/a</a>"#), "https://example.test/a");
+        // An image link is its target.
+        assert_eq!(converted(r#"Logo<a href="https://example.test/"><img src="cid:x"></a>"#), "Logo https://example.test/");
+        // Mail links show the address, without query parameters.
+        assert_eq!(converted(r#"<a href="mailto:help@example.test?subject=Hi">Write to us</a>"#), "Write to us (help@example.test)");
+        // A label posing as another address shows where it really goes.
+        assert_eq!(
+            converted(r#"<a href="https://evil.test/login">https://bank.test/login</a>"#),
+            "https://bank.test/login (https://evil.test/login)"
+        );
+    }
+
+    #[test]
+    fn reading_text_drops_unsafe_or_meaningless_targets() {
+        for href in ["javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "/relative", "https://", "https:///x", "mailto:nobody", "https://a.test/ b"] {
+            let html = format!(r#"<a href="{href}">Click</a>"#);
+            assert_eq!(converted(&html), "Click", "{href}");
+        }
+    }
+
+    #[test]
+    fn reading_text_keeps_authored_text_and_replaces_derived_text() {
+        let html = r#"<p>See <a href="https://example.test/doc">the document</a>.</p>"#;
+        // Stored for HTML-only mail: `html_to_text` of the HTML, with the link lost.
+        let derived = super::html_to_text(html);
+        assert_eq!(derived, "See the document.");
+        assert_eq!(reading_text(Some(&derived), html), ReadingText::Converted("See the document (https://example.test/doc).".into()));
+        assert_eq!(reading_text(Some("  \n"), html), ReadingText::Converted("See the document (https://example.test/doc).".into()));
+        // The sender's own text part is shown as written.
+        assert_eq!(reading_text(Some("See https://example.test/doc"), html), ReadingText::Authored);
+        // Plain `html_to_text` (search, snippets, stored text) is unchanged.
+        assert!(!super::html_to_text(html).contains("https://"));
+    }
+
+    #[test]
+    fn reading_text_reports_html_beyond_the_parser_limits() {
+        let huge = "<b>x</b>".repeat(crate::browser::MAX_TAG_STARTS);
+        assert_eq!(reading_text(None, &huge), ReadingText::TooLarge);
+        assert_eq!(reading_text(Some(""), &huge), ReadingText::TooLarge);
+        assert_eq!(reading_text(Some("Hello"), &huge), ReadingText::Authored);
+    }
     use super::*;
 
     #[test]

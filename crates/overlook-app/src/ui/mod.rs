@@ -815,8 +815,8 @@ pub struct MailWindow {
     downloaded_attachments: HashSet<AttachmentId>,
     attachment_presence_gen: u64,
     /// Cached plain-text HTML per message in the open thread.
-    /// Native text views by message: source fingerprint, built view HTML, whether it has text.
-    plain_text_html_cache: std::cell::RefCell<HashMap<MessageId, (u64, SharedString, bool)>>,
+    /// Native text views by message (see `reader::NativeText`).
+    plain_text_html_cache: std::cell::RefCell<HashMap<MessageId, reader::NativeText>>,
     /// HTML bodies being converted to text in the background, by source fingerprint.
     plain_text_converting: std::cell::RefCell<HashMap<MessageId, u64>>,
     /// The last Retry on the missing-browser banner still found no browser.
