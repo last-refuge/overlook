@@ -86,12 +86,15 @@ printing projection; it is not yet guaranteed to match the new inline surface.
 - Remote consent remains an explicit per-message choice or the global **Remote
   content** preference. The legacy persisted preference key remains compatible.
 
-Email paper defaults to white with dark text. In a dark theme, the reading pane's
-sun/moon button switches message bodies between light paper and the theme's dark
-colors. The choice is saved across messages and windows. Chromium uses the chosen
-color scheme for message HTML. In dark mode, flat white and near-black sections
-take on the theme's background, with an outline and the same padding as light
-paper. Native gutters, plain text, and loading and fallback content use matching
+Email paper defaults to white with dark text (**Light paper**). In a dark theme,
+**Settings → General → Appearance → Message body** (**Match theme**) and the reading
+pane's sun/moon button switch message bodies between light paper and the theme's dark
+colors; switching the theme in Settings (or the desktop theme, when following the system)
+re-renders open messages in the updated colors. The choice is saved across messages and
+windows.
+Chromium uses the chosen color scheme for message HTML. In dark mode, flat white and
+near-black sections take on the theme's background, with an outline and the same padding
+as light paper. Native gutters, plain text, and loading and fallback content use matching
 colors. Compose previews, reply quote previews, and Outbox previews use light
 paper. Fonts depend on installed system fonts and consent for authored remote
 fonts.
@@ -100,11 +103,61 @@ bridging is not implemented yet.
 
 ## Runtime and packaging
 
-Chromium is required for message bodies. The Arch package depends on `chromium`.
-Other installations must provide a compatible Chromium executable on PATH, or set
-`OVERLOOK_BROWSER_BIN` to its file path. A missing engine or failed sandbox is an
-explicit rendering error, never a silent switch back to lossy native rendering.
-Do not disable the sandbox to work around an installation failure.
+Formatted message bodies need a Chromium-based browser. Overlook uses the first it finds:
+
+1. `OVERLOOK_BROWSER_BIN`, if set. It must be an absolute path to an executable file. A
+   path that does not qualify is reported as missing; it is never quietly replaced by
+   another browser.
+2. On PATH: `chromium`, `chromium-browser`, `google-chrome`, `google-chrome-stable`,
+   `brave-browser`, `brave-browser-stable`, `brave`, `microsoft-edge`,
+   `microsoft-edge-stable`, `vivaldi`, `vivaldi-stable`. Only absolute PATH entries are
+   searched, and only executable files count: an empty or relative entry cannot make
+   Overlook run a same-named file from its working directory.
+3. On macOS: `Chromium`, `Google Chrome`, `Brave Browser`, `Microsoft Edge` and `Vivaldi`
+   app bundles (`<name>.app/Contents/MacOS/<name>`) in `/Applications`, then
+   `~/Applications`. Apps started from the Finder do not see shell environment variables,
+   so `OVERLOOK_BROWSER_BIN` mainly helps when Overlook is started from a terminal.
+
+Overlook runs it headless, with its own empty profile and the isolation described above.
+It never touches that browser's ordinary profile. Managed policies that a vendor build reads
+from its own system directory (for example a proxy set by an organization) can still apply;
+request interception and the resolver rules remain in force. The Arch package depends on
+`chromium`.
+
+Detection runs off the UI thread: once when a window opens, then every 30 seconds while no
+browser has been found, and whenever **Retry** is pressed. Rendering only reads the last
+result.
+
+### Explicit plain-text fallback
+
+When no browser is found, received messages stay readable, drawn natively as plain text.
+A sender's own text/plain part is shown as written. Otherwise, including when the stored
+text is only the HTML's text with its links lost, the HTML is converted again in the
+background (the text part or snippet shows meanwhile). In that conversion an http(s) or
+mailto link keeps its target after its label, as `Reset password (https://…)`, unless
+the label already shows it. Scripts, data, file and relative targets are dropped. HTML
+beyond the parser's limits (4 MiB or 50,000 tags) shows the snippet with a note that the
+message is too large to show as plain text, never a blank body. A banner on every
+message with HTML says this is a simplified view because no Chromium-based browser was
+found. It explains how to install one or set `OVERLOOK_BROWSER_BIN`, and offers **Retry**,
+which looks for a browser again and says so if there is still none. The reading pane's
+plain-text button is highlighted and disabled, with a tooltip giving the reason.
+The fallback is always announced. It is separate from the native text shown for expanded
+messages beyond the four live browser views (see above), and it never uses the lossy native
+HTML projection. Overlook does not disable the sandbox to work around an installation
+failure. Compose previews, quote previews and Outbox previews still need the browser.
+Without one, they show the missing-browser error and **Retry**.
+
+### Reading as plain text by choice
+
+**Settings → Mail → Reading → Read messages as plain text**, and the reading pane's **Show
+messages as plain text** button, show every message in a conversation (received or sent) as
+native plain text. In this mode no window keeps a browser for reading: switching it on
+releases the reading views' Chromium processes in every open window, cancels pending
+pre-renders, keeps no spare warm Chromium processes and skips background pre-rendering.
+Messages with HTML show a short note and a **Show formatted** button. Inline images are
+listed as attachments instead of being embedded. Remote content is never fetched. The
+choice is saved across messages and windows.
 
 ## Validation
 

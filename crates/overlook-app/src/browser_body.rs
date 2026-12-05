@@ -362,7 +362,7 @@ fn failure_message(code: &str, retained: bool) -> &'static str {
     if retained {
         "Browser stopped updating. Last rendered content retained. Content is frozen; live interactions are unavailable."
     } else if code == "missingBinary" {
-        "The isolated browser could not start. Install Chromium, then retry."
+        "No Chromium-based browser was found to show this message. Install Chromium (or Google Chrome, Brave, Microsoft Edge or Vivaldi), or set OVERLOOK_BROWSER_BIN to its absolute path, then retry."
     } else {
         "The isolated browser could not render this message. Retry to try again."
     }
