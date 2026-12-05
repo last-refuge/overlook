@@ -1819,18 +1819,47 @@ impl Store {
 
     // ------------------------------------------------------------------- search
 
-    /// Full-text search over downloaded mail. Returns matching message ids, best first.
+    /// Full-text and structured filter search over downloaded mail. Returns matching message
+    /// ids, best/newest first.
     pub fn search(&self, account: &AccountId, query: &str) -> Result<Vec<MessageId>> {
-        let fts = fts_query(query);
-        if fts.is_empty() {
+        self.search_at(account, query, overlook_core::time::now())
+    }
+
+    /// Deterministic version of [`Self::search`] using `now_ms` for relative date filters.
+    pub fn search_at(&self, account: &AccountId, query: &str, now_ms: Timestamp) -> Result<Vec<MessageId>> {
+        let parsed = overlook_core::search::parse_query(query);
+        if parsed.is_empty() {
             return Ok(Vec::new());
         }
+        if parsed.is_plain_positive_text_only() {
+            let fts = fts_query(query);
+            if fts.is_empty() {
+                return Ok(Vec::new());
+            }
+            return self.with_read(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT m.id FROM messages_fts f JOIN messages m ON m.rowid = f.rowid
+                     WHERE messages_fts MATCH ?1 AND m.account_id = ?2 ORDER BY rank LIMIT 500",
+                )?;
+                let rows = stmt.query_map(params![fts, account.0], |r| Ok(MessageId(r.get(0)?)))?;
+                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            });
+        }
         self.with_read(|c| {
-            let mut stmt = c.prepare(
-                "SELECT m.id FROM messages_fts f JOIN messages m ON m.rowid = f.rowid
-                 WHERE messages_fts MATCH ?1 AND m.account_id = ?2 ORDER BY rank LIMIT 500",
-            )?;
-            let rows = stmt.query_map(params![fts, account.0], |r| Ok(MessageId(r.get(0)?)))?;
+            let owner_email: String = c
+                .query_row("SELECT email FROM accounts WHERE id=?1", [&account.0], |r| r.get(0))
+                .optional()?
+                .unwrap_or_default();
+            let Some((where_sql, bind_values)) =
+                build_structured_search_sql(&account.0, &owner_email, &parsed, now_ms)
+            else {
+                return Ok(Vec::new());
+            };
+            let sql = format!(
+                "SELECT m.id FROM messages m WHERE m.account_id = ?1 AND ({where_sql}) ORDER BY m.date DESC LIMIT 500"
+            );
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(bind_values), |r| Ok(MessageId(r.get(0)?)))?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })
     }
@@ -2186,6 +2215,228 @@ fn fts_query(input: &str) -> String {
         .map(|w| format!("\"{w}\"*"))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn fts_term_expr(term: &overlook_core::search::SearchTextTerm) -> String {
+    if term.quoted {
+        let clean = term.value.replace(['"', '\0'], "");
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("\"{trimmed}\"")
+        }
+    } else {
+        fts_query(&term.value)
+    }
+}
+
+fn resolve_person_like(pattern: &str, owner_email: &str) -> String {
+    let resolved = if pattern == "me" && !owner_email.is_empty() {
+        owner_email.to_ascii_lowercase()
+    } else {
+        pattern.to_owned()
+    };
+    format!("%{}%", escape_like(&resolved))
+}
+
+fn build_structured_search_sql(
+    account_id: &str,
+    owner_email: &str,
+    parsed: &overlook_core::search::ParsedSearchQuery,
+    now_ms: Timestamp,
+) -> Option<(String, Vec<rusqlite::types::Value>)> {
+    use overlook_core::search::{
+        resolve_date_range, resolve_relative_duration_ms, HasFilter, IsFilter, SearchFilter,
+    };
+    use rusqlite::types::Value;
+
+    let mut params: Vec<Value> = vec![Value::Text(account_id.to_owned())];
+    let mut push_param = |v: Value| -> usize {
+        params.push(v);
+        params.len()
+    };
+
+    let mut branch_sqls: Vec<String> = Vec::new();
+    for branch in &parsed.branches {
+        if branch.is_empty() {
+            continue;
+        }
+        let mut clauses: Vec<String> = Vec::new();
+        let mut positive_fts: Vec<String> = Vec::new();
+        for term in &branch.terms {
+            let expr = fts_term_expr(term);
+            if expr.is_empty() {
+                continue;
+            }
+            if term.negated {
+                let p = push_param(Value::Text(expr));
+                clauses.push(format!(
+                    "m.rowid NOT IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?{p})"
+                ));
+            } else {
+                positive_fts.push(expr);
+            }
+        }
+        if !positive_fts.is_empty() {
+            let p = push_param(Value::Text(positive_fts.join(" ")));
+            clauses.push(format!(
+                "m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?{p})"
+            ));
+        }
+
+        for pred in &branch.filters {
+            let inner = match &pred.filter {
+                SearchFilter::From { pattern, .. } => {
+                    let like = resolve_person_like(pattern, owner_email);
+                    let p = push_param(Value::Text(like));
+                    format!(
+                        "(lower(COALESCE(json_extract(m.from_json, '$.email'), '')) LIKE ?{p} ESCAPE '\\' OR lower(COALESCE(json_extract(m.from_json, '$.name'), '')) LIKE ?{p} ESCAPE '\\')"
+                    )
+                }
+                SearchFilter::To { pattern, .. } => {
+                    let like = resolve_person_like(pattern, owner_email);
+                    let p = push_param(Value::Text(like));
+                    format!(
+                        "EXISTS (SELECT 1 FROM json_each(m.to_json) je WHERE lower(COALESCE(json_extract(je.value, '$.email'), '')) LIKE ?{p} ESCAPE '\\' OR lower(COALESCE(json_extract(je.value, '$.name'), '')) LIKE ?{p} ESCAPE '\\')"
+                    )
+                }
+                SearchFilter::Cc { pattern, .. } => {
+                    let like = resolve_person_like(pattern, owner_email);
+                    let p = push_param(Value::Text(like));
+                    format!(
+                        "EXISTS (SELECT 1 FROM json_each(m.cc_json) je WHERE lower(COALESCE(json_extract(je.value, '$.email'), '')) LIKE ?{p} ESCAPE '\\' OR lower(COALESCE(json_extract(je.value, '$.name'), '')) LIKE ?{p} ESCAPE '\\')"
+                    )
+                }
+                SearchFilter::Bcc { pattern, .. } => {
+                    let like = resolve_person_like(pattern, owner_email);
+                    let p = push_param(Value::Text(like));
+                    format!(
+                        "EXISTS (SELECT 1 FROM json_each(m.bcc_json) je WHERE lower(COALESCE(json_extract(je.value, '$.email'), '')) LIKE ?{p} ESCAPE '\\' OR lower(COALESCE(json_extract(je.value, '$.name'), '')) LIKE ?{p} ESCAPE '\\')"
+                    )
+                }
+                SearchFilter::Participant { pattern, .. } => {
+                    let like = resolve_person_like(pattern, owner_email);
+                    let p = push_param(Value::Text(like));
+                    format!(
+                        "(lower(COALESCE(json_extract(m.from_json, '$.email'), '')) LIKE ?{p} ESCAPE '\\' \
+                         OR lower(COALESCE(json_extract(m.from_json, '$.name'), '')) LIKE ?{p} ESCAPE '\\' \
+                         OR EXISTS (SELECT 1 FROM json_each(m.to_json) je WHERE lower(COALESCE(json_extract(je.value, '$.email'), '')) LIKE ?{p} ESCAPE '\\' OR lower(COALESCE(json_extract(je.value, '$.name'), '')) LIKE ?{p} ESCAPE '\\') \
+                         OR EXISTS (SELECT 1 FROM json_each(m.cc_json) je WHERE lower(COALESCE(json_extract(je.value, '$.email'), '')) LIKE ?{p} ESCAPE '\\' OR lower(COALESCE(json_extract(je.value, '$.name'), '')) LIKE ?{p} ESCAPE '\\') \
+                         OR EXISTS (SELECT 1 FROM json_each(m.bcc_json) je WHERE lower(COALESCE(json_extract(je.value, '$.email'), '')) LIKE ?{p} ESCAPE '\\' OR lower(COALESCE(json_extract(je.value, '$.name'), '')) LIKE ?{p} ESCAPE '\\'))"
+                    )
+                }
+                SearchFilter::Subject { pattern, .. } => {
+                    let p = push_param(Value::Text(format!("%{}%", escape_like(pattern))));
+                    format!("lower(m.subject) LIKE ?{p} ESCAPE '\\'")
+                }
+                SearchFilter::Filename { pattern, .. } => {
+                    let p = push_param(Value::Text(format!("%{}%", escape_like(pattern))));
+                    format!(
+                        "EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id AND lower(a.filename) LIKE ?{p} ESCAPE '\\')"
+                    )
+                }
+                SearchFilter::Has { kind, .. } => match kind {
+                    HasFilter::Attachment => {
+                        "EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id AND (a.content_id IS NULL OR lower(a.mime_type) NOT LIKE 'image/%'))".to_owned()
+                    }
+                    HasFilter::Star => "m.is_starred = 1".to_owned(),
+                    HasFilter::Invite => "m.invitation_json IS NOT NULL".to_owned(),
+                },
+                SearchFilter::Is { kind, .. } => match kind {
+                    IsFilter::Unread => "m.is_read = 0".to_owned(),
+                    IsFilter::Read => "m.is_read = 1".to_owned(),
+                    IsFilter::Starred => "m.is_starred = 1".to_owned(),
+                    IsFilter::Important => "m.is_important = 1".to_owned(),
+                    IsFilter::Sent => {
+                        "(m.is_outgoing = 1 OR EXISTS (SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id AND lower(l.kind) = 'sent'))"
+                            .to_owned()
+                    }
+                    IsFilter::Snoozed => {
+                        "EXISTS (SELECT 1 FROM conversation_snoozes cs WHERE cs.account_id = m.account_id AND cs.conversation_id = m.conversation_id)"
+                            .to_owned()
+                    }
+                },
+                SearchFilter::In { mailbox, .. } => match mailbox.as_str() {
+                    "anywhere" | "all" => "1=1".to_owned(),
+                    "starred" => "m.is_starred = 1".to_owned(),
+                    "snoozed" => {
+                        "EXISTS (SELECT 1 FROM conversation_snoozes cs WHERE cs.account_id = m.account_id AND cs.conversation_id = m.conversation_id)"
+                            .to_owned()
+                    }
+                    "archive" => {
+                        "NOT EXISTS (SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id AND lower(l.kind) IN ('inbox', 'trash', 'spam', 'drafts'))"
+                            .to_owned()
+                    }
+                    other => {
+                        let p_exact = push_param(Value::Text(other.to_owned()));
+                        let p_like = push_param(Value::Text(format!("%{}%", escape_like(other))));
+                        format!(
+                            "EXISTS (SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id AND (lower(l.kind) = ?{p_exact} OR lower(l.name) = ?{p_exact} OR lower(l.name) LIKE ?{p_like} ESCAPE '\\'))"
+                        )
+                    }
+                },
+                SearchFilter::After { raw } => match resolve_date_range(raw, now_ms) {
+                    Some((start, _)) => {
+                        let p = push_param(Value::Integer(start));
+                        format!("m.date >= ?{p}")
+                    }
+                    None => "0".to_owned(),
+                },
+                SearchFilter::Before { raw } => match resolve_date_range(raw, now_ms) {
+                    Some((start, _)) => {
+                        let p = push_param(Value::Integer(start));
+                        format!("m.date < ?{p}")
+                    }
+                    None => "0".to_owned(),
+                },
+                SearchFilter::On { raw } => match resolve_date_range(raw, now_ms) {
+                    Some((start, end)) => {
+                        let p_start = push_param(Value::Integer(start));
+                        let p_end = push_param(Value::Integer(end));
+                        format!("(m.date >= ?{p_start} AND m.date < ?{p_end})")
+                    }
+                    None => "0".to_owned(),
+                },
+                SearchFilter::NewerThan { raw } => match resolve_relative_duration_ms(raw) {
+                    Some(dur) => {
+                        let p = push_param(Value::Integer(now_ms.saturating_sub(dur)));
+                        format!("m.date >= ?{p}")
+                    }
+                    None => "0".to_owned(),
+                },
+                SearchFilter::OlderThan { raw } => match resolve_relative_duration_ms(raw) {
+                    Some(dur) => {
+                        let p = push_param(Value::Integer(now_ms.saturating_sub(dur)));
+                        format!("m.date < ?{p}")
+                    }
+                    None => "0".to_owned(),
+                },
+                SearchFilter::Larger { bytes, .. } => {
+                    let p = push_param(Value::Integer((*bytes).min(i64::MAX as u64) as i64));
+                    format!(
+                        "(COALESCE((SELECT COALESCE(length(b.body_text), 0) + COALESCE(length(b.body_html), 0) FROM message_bodies b WHERE b.message_id = m.id), 0) + COALESCE((SELECT SUM(a.size_bytes) FROM attachments a WHERE a.message_id = m.id), 0)) >= ?{p}"
+                    )
+                }
+                SearchFilter::Smaller { bytes, .. } => {
+                    let p = push_param(Value::Integer((*bytes).min(i64::MAX as u64) as i64));
+                    format!(
+                        "(COALESCE((SELECT COALESCE(length(b.body_text), 0) + COALESCE(length(b.body_html), 0) FROM message_bodies b WHERE b.message_id = m.id), 0) + COALESCE((SELECT SUM(a.size_bytes) FROM attachments a WHERE a.message_id = m.id), 0)) <= ?{p}"
+                    )
+                }
+            };
+            clauses.push(if pred.negated {
+                format!("NOT ({inner})")
+            } else {
+                inner
+            });
+        }
+        if !clauses.is_empty() {
+            branch_sqls.push(format!("({})", clauses.join(" AND ")));
+        }
+    }
+
+    (!branch_sqls.is_empty()).then(|| (branch_sqls.join(" OR "), params))
 }
 
 fn row_to_label(r: &Row<'_>) -> rusqlite::Result<Label> {
@@ -3873,6 +4124,113 @@ mod tests {
         assert_eq!(coverage.messages_total, 3);
         assert_eq!(coverage.bodies_cached, 2);
         assert!(coverage.sentence().contains("1 have headers only"));
+    }
+
+    #[test]
+    fn structured_search_filters_compound_negation_and_or() {
+        let store = Store::open_in_memory().unwrap();
+        seeded(&store);
+        let acct = AccountId::from("acct-1");
+
+        let mut closing = message("m-closing", "Closing Disclosure Q4", "Please wire on Monday.", &["label-inbox"]);
+        closing.from = Address::named("Jason", "jason@example.com");
+        closing.to = vec![Address::named("Howard Rouse", "howard.rouse@mortgageautomator.com")];
+        closing.cc = vec![Address::named("Escrow Team", "escrow@mortgageautomator.com")];
+        closing.bcc = vec![Address::new(None, "compliance@example.com")];
+        closing.is_read = false;
+        closing.is_starred = true;
+        closing.is_outgoing = true;
+        closing.date = overlook_core::tz::parse_rfc3339("2026-12-03T18:00:00Z").unwrap();
+        closing.attachments = vec![Attachment {
+            id: AttachmentId::from("att-pdf"),
+            message_id: MessageId::from("m-closing"),
+            filename: "closing_statement_100%.pdf".into(),
+            mime_type: "application/pdf".into(),
+            size_bytes: 2 * 1024 * 1024,
+            local_path: None,
+            provider_id: None,
+            content_id: None,
+        }];
+
+        let mut archived_inline = message("m-inline", "Weekly Update", "Only an inline signature graphic.", &[]);
+        archived_inline.from = Address::named("Howard Rouse", "howard.rouse@mortgageautomator.com");
+        archived_inline.to = vec![Address::named("Jason", "jason@example.com")];
+        archived_inline.is_read = true;
+        archived_inline.date = overlook_core::tz::parse_rfc3339("2026-11-10T10:00:00Z").unwrap();
+        archived_inline.attachments = vec![Attachment {
+            id: AttachmentId::from("att-cid"),
+            message_id: MessageId::from("m-inline"),
+            filename: "logo.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 1200,
+            local_path: None,
+            provider_id: None,
+            content_id: Some("cid-logo".into()),
+        }];
+
+        store.upsert_messages(&[closing, archived_inline]).unwrap();
+
+        let now_ms = overlook_core::tz::parse_rfc3339("2026-12-04T12:00:00Z").unwrap();
+        assert_eq!(
+            store.search_at(&acct, "to:howard.rouse@mortgageautomator.com", now_ms).unwrap(),
+            vec![MessageId::from("m-closing")]
+        );
+        assert_eq!(
+            store.search_at(&acct, "participant:howard.rouse@mortgageautomator.com", now_ms).unwrap(),
+            vec![MessageId::from("m-closing"), MessageId::from("m-inline")]
+        );
+        assert_eq!(
+            store.search_at(&acct, "cc:escrow bcc:compliance is:unread is:starred", now_ms).unwrap(),
+            vec![MessageId::from("m-closing")]
+        );
+        assert_eq!(
+            store.search_at(&acct, "from:me", now_ms).unwrap(),
+            vec![MessageId::from("m-closing")]
+        );
+        assert_eq!(
+            store.search_at(&acct, "in:archive to:me", now_ms).unwrap(),
+            vec![MessageId::from("m-inline")]
+        );
+        // `has:attachment` ignores inline CID images.
+        assert_eq!(
+            store.search_at(&acct, "has:attachment", now_ms).unwrap(),
+            vec![MessageId::from("m-closing")]
+        );
+        // LIKE wildcard characters `%` and `_` in filename match literally rather than acting as wildcards.
+        assert_eq!(
+            store.search_at(&acct, "filename:100%", now_ms).unwrap(),
+            vec![MessageId::from("m-closing")]
+        );
+        assert!(store.search_at(&acct, "filename:1000", now_ms).unwrap().is_empty());
+
+        // Compound + size + relative date + quoted phrase + negation.
+        assert_eq!(
+            store
+                .search_at(
+                    &acct,
+                    "to:howard.rouse@mortgageautomator.com has:attachment subject:\"Closing Disclosure\" larger:1m newer_than:7d -wire",
+                    now_ms
+                )
+                .unwrap(),
+            Vec::<MessageId>::new()
+        );
+        assert_eq!(
+            store
+                .search_at(
+                    &acct,
+                    "to:howard.rouse@mortgageautomator.com has:attachment subject:\"Closing Disclosure\" larger:1m newer_than:7d \"wire on\"",
+                    now_ms
+                )
+                .unwrap(),
+            vec![MessageId::from("m-closing")]
+        );
+        // `in:archive` and `OR`.
+        assert_eq!(
+            store
+                .search_at(&acct, "in:archive OR bcc:compliance", now_ms)
+                .unwrap(),
+            vec![MessageId::from("m-closing"), MessageId::from("m-inline")]
+        );
     }
 
     #[test]

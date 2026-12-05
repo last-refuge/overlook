@@ -839,7 +839,12 @@ impl MailWindow {
         let sender_email = if m.is_outgoing { self.account_email(&m.account_id) } else { m.from.email.clone() };
         let mid = m.id.clone();
         let is_latest = self.active_summary().is_some_and(|s| s.latest_message_id == m.id);
-        let collapse_id = m.id.clone();
+        let header_open = self.header_expanded.contains(&m.id);
+        let toggle_header_id = m.id.clone();
+        let toggle_btn_id = m.id.clone();
+        let menu_header_id = m.id.clone();
+        let menu_collapse_id = m.id.clone();
+        let collapse_btn_id = m.id.clone();
         let menu_message = m.clone();
         let t = cx.entity().downgrade();
 
@@ -857,12 +862,12 @@ impl MailWindow {
                     .items_start()
                     .flex_wrap()
                     .gap(px(12.))
-                    .when(!is_latest, |d| d.cursor_pointer())
+                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _w, cx| {
-                        if !is_latest {
-                            this.expanded.remove(&collapse_id);
-                            cx.notify();
+                        if !this.header_expanded.remove(&toggle_header_id) {
+                            this.header_expanded.insert(toggle_header_id.clone());
                         }
+                        cx.notify();
                     }))
                     .child(if m.is_outgoing { owner_avatar(&owner, 34., &p) } else { avatar(&who, 34., &p) })
                     .child(
@@ -883,18 +888,67 @@ impl MailWindow {
                                     .when(!sender_email.eq_ignore_ascii_case(&who.display_name()), |d| d.child(div().text_size(crate::ui::ui_px(12.)).font_weight(FontWeight::NORMAL).text_color(p.muted).child(format!("<{sender_email}>"))));
                                 self.contact_trigger("from", &m.id, &who, sender, cx)
                             })
-                            .child(self.render_recipients(m, cx)),
+                            .when(!header_open, |d| d.child(self.render_recipients(m, cx)))
+                            .when(header_open, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(crate::ui::ui_px(11.))
+                                        .text_color(p.muted)
+                                        .child("Full header · click to collapse"),
+                                )
+                            }),
                     )
                     // When it was sent, over the message's own commands: reply, reply all,
                     // forward, and the rest in a menu, joined in one segmented group.
                     .child(v_flex().items_end().gap(px(6.))
-                        .child(div().text_size(crate::ui::ui_px(12.)).text_color(p.muted).child(format!("{} · {}", overlook_core::tz::zoned(m.date).strftime("%b %-d, %Y"), overlook_core::tz::format_clock(m.date))))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(div().text_size(crate::ui::ui_px(12.)).text_color(p.muted).child(format!("{} · {}", overlook_core::tz::zoned(m.date).strftime("%b %-d, %Y"), overlook_core::tz::format_clock(m.date))))
+                                .child(
+                                    Button::new(SharedString::from(format!("hdr-toggle-{}", m.id)))
+                                        .ghost()
+                                        .xsmall()
+                                        .size(px(22.))
+                                        .p(px(0.))
+                                        .child(icon(if header_open { "chevron-up" } else { "chevron-down" }).size(px(14.)).text_color(p.muted))
+                                        .accessibility_label(if header_open { "Show compact header" } else { "Show full header" })
+                                        .tooltip(if header_open { "Show compact header" } else { "Show full header" })
+                                        .on_click(cx.listener(move |this, _, _w, cx| {
+                                            cx.stop_propagation();
+                                            if !this.header_expanded.remove(&toggle_btn_id) {
+                                                this.header_expanded.insert(toggle_btn_id.clone());
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(!is_latest, |d| {
+                                    d.child(
+                                        Button::new(SharedString::from(format!("msg-collapse-{}", m.id)))
+                                            .ghost()
+                                            .xsmall()
+                                            .size(px(22.))
+                                            .p(px(0.))
+                                            .child(icon("chevrons-down-up").size(px(13.)).text_color(p.muted))
+                                            .accessibility_label("Collapse message")
+                                            .tooltip("Collapse message")
+                                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                                cx.stop_propagation();
+                                                this.expanded.remove(&collapse_btn_id);
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        )
                         .child(h_flex()
+                            .id(SharedString::from(format!("macts-{}", m.id)))
                             .items_center()
                             .rounded(px(8.))
                             .border_1()
                             .border_color(p.control_border.opacity(0.45))
                             .overflow_hidden()
+                            .on_click(|_, _, cx| cx.stop_propagation())
                             .child(self.message_reply_actions(m, true, cx))
                             .child(
                         Button::new(SharedString::from(format!("mmenu-{}", m.id)))
@@ -918,6 +972,28 @@ impl MailWindow {
                                 let menu = item(menu, "Reply all", t.clone(), m.clone(), |this, m, w, cx| this.reply_to(DraftKind::ReplyAll, m, w, cx));
                                 let menu = item(menu, "Forward", t.clone(), m.clone(), |this, m, w, cx| this.reply_to(DraftKind::Forward, m, w, cx));
                                 let menu = menu.separator();
+                                let th = t.clone();
+                                let hid = menu_header_id.clone();
+                                let menu = menu.item(PopupMenuItem::new(if header_open { "Show compact header" } else { "Show full header" }).on_click(move |_, _w, cx| {
+                                    let _ = th.update(cx, |this, cx| {
+                                        if !this.header_expanded.remove(&hid) {
+                                            this.header_expanded.insert(hid.clone());
+                                        }
+                                        cx.notify();
+                                    });
+                                }));
+                                let menu = if !is_latest {
+                                    let tc = t.clone();
+                                    let cid = menu_collapse_id.clone();
+                                    menu.item(PopupMenuItem::new("Collapse message").on_click(move |_, _w, cx| {
+                                        let _ = tc.update(cx, |this, cx| {
+                                            this.expanded.remove(&cid);
+                                            cx.notify();
+                                        });
+                                    }))
+                                } else {
+                                    menu
+                                };
                                 let menu = item(menu, if m.is_read { "Mark as unread" } else { "Mark as read" }, t.clone(), m.clone(), |this, m, w, cx| {
                                     let read = !m.is_read;
                                     this.set_read_for(&m.account_id, vec![m.id.clone()], read, w, cx)
@@ -930,6 +1006,7 @@ impl MailWindow {
                             )),
                     ),
             )
+            .when(header_open, |d| d.child(self.render_expanded_header_panel(m, cx)))
             .children(self.pinned_contact_card(m, cx))
             .when(!m.body.is_cached(), |d| {
                 d.child(
@@ -1026,6 +1103,175 @@ impl MailWindow {
                 )
             })
             .child(self.message_reply_actions(m, false, cx))
+    }
+
+    fn header_addr_trigger(
+        &self,
+        msg_id: &MessageId,
+        group: &str,
+        idx: usize,
+        addr: &Address,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = *cx.palette();
+        let text = format_header_address(addr);
+        let label = div()
+            .id(SharedString::from(format!("hdr-{group}-{msg_id}-{idx}")))
+            .text_size(crate::ui::ui_px(12.))
+            .text_color(p.foreground)
+            .hover(|d| d.text_color(p.accent))
+            .child(text);
+        self.contact_trigger(&format!("hdr-{group}-{idx}"), msg_id, addr, label, cx)
+    }
+
+    fn header_addr_list(
+        &self,
+        msg_id: &MessageId,
+        group: &str,
+        addrs: &[Address],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = *cx.palette();
+        let last = addrs.len().saturating_sub(1);
+        h_flex()
+            .flex_wrap()
+            .items_baseline()
+            .gap_x(px(6.))
+            .gap_y(px(2.))
+            .children(addrs.iter().enumerate().map(|(i, a)| {
+                h_flex()
+                    .items_baseline()
+                    .child(self.header_addr_trigger(msg_id, group, i, a, cx))
+                    .when(i < last, |d| d.child(div().text_color(p.muted).child(",")))
+            }))
+            .into_any_element()
+    }
+
+    /// Full multi-row header panel shown when clicking a compact message header:
+    /// full `From`, optional `Reply-To`, untruncated `To`/`Cc`/`Bcc` with email addresses,
+    /// full date/time, subject, and optional account/labels.
+    fn render_expanded_header_panel(&self, m: &Message, cx: &mut Context<Self>) -> AnyElement {
+        let p = *cx.palette();
+        let account = self.known_account(&m.account_id);
+        let owner = account
+            .as_ref()
+            .map(|a| Address::named(&a.display_name, &a.email))
+            .unwrap_or_else(|| self.owner());
+        let details = MessageHeaderDetails::from_message(m, &owner, self.accounts.len(), &self.time_zone);
+        let account_labels = self.labels_for_account(&m.account_id);
+        let user_labels: Vec<(String, Option<Hsla>)> = m
+            .label_ids
+            .iter()
+            .filter_map(|id| account_labels.iter().find(|l| &l.id == id))
+            .filter(|l| l.kind == LabelKind::User)
+            .map(|l| {
+                (
+                    overlook_core::sidebar::folder_title(&l.name).to_owned(),
+                    p.label_color(l.color.as_deref()),
+                )
+            })
+            .collect();
+
+        let row = |label: &'static str, value: AnyElement| -> AnyElement {
+            h_flex()
+                .items_baseline()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .w(px(64.))
+                        .flex_none()
+                        .text_size(crate::ui::ui_px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.muted)
+                        .child(label),
+                )
+                .child(div().flex_1().min_w_0().child(value))
+                .into_any_element()
+        };
+
+        let from_el = self.header_addr_trigger(&m.id, "from", 0, &details.from, cx);
+        let reply_to_el = details
+            .reply_to
+            .as_ref()
+            .map(|rt| self.header_addr_trigger(&m.id, "reply-to", 0, rt, cx));
+        let to_el = self.header_addr_list(&m.id, "to", &details.to, cx);
+        let cc_el = (!details.cc.is_empty()).then(|| self.header_addr_list(&m.id, "cc", &details.cc, cx));
+        let bcc_el = (!details.bcc.is_empty()).then(|| self.header_addr_list(&m.id, "bcc", &details.bcc, cx));
+
+        let collapse_id = m.id.clone();
+        v_flex()
+            .id(SharedString::from(format!("mhead-full-{}", m.id)))
+            .w_full()
+            .px(px(12.))
+            .py(px(10.))
+            .gap(px(6.))
+            .rounded(px(8.))
+            .bg(p.chip.opacity(0.55))
+            .border_1()
+            .border_color(p.divider)
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _w, cx| {
+                this.header_expanded.remove(&collapse_id);
+                cx.notify();
+            }))
+            .child(row("From", from_el))
+            .children(reply_to_el.map(|el| row("Reply-To", el)))
+            .child(row("To", to_el))
+            .children(cc_el.map(|el| row("Cc", el)))
+            .children(bcc_el.map(|el| row("Bcc", el)))
+            .child(row(
+                "Date",
+                div()
+                    .text_size(crate::ui::ui_px(12.))
+                    .text_color(p.foreground)
+                    .child(details.full_date)
+                    .into_any_element(),
+            ))
+            .when(!details.subject.is_empty(), |d| {
+                d.child(row(
+                    "Subject",
+                    div()
+                        .text_size(crate::ui::ui_px(12.))
+                        .text_color(p.foreground)
+                        .child(details.subject)
+                        .into_any_element(),
+                ))
+            })
+            .children(details.account.map(|acct| {
+                row(
+                    "Account",
+                    div()
+                        .text_size(crate::ui::ui_px(12.))
+                        .text_color(p.muted)
+                        .child(acct)
+                        .into_any_element(),
+                )
+            }))
+            .when(!user_labels.is_empty(), |d| {
+                d.child(row(
+                    "Labels",
+                    h_flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .children(user_labels.into_iter().map(|(name, color)| {
+                            h_flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .h(px(20.))
+                                .px(px(8.))
+                                .rounded(px(10.))
+                                .bg(p.message_surface())
+                                .border_1()
+                                .border_color(p.divider)
+                                .text_size(crate::ui::ui_px(11.))
+                                .text_color(p.foreground)
+                                .children(color.map(|c| div().size(px(6.)).rounded_full().bg(c)))
+                                .child(name)
+                        }))
+                        .into_any_element(),
+                ))
+            })
+            .into_any_element()
     }
 
     /// Reply, reply all and forward for one message: icon segments in its header
@@ -1882,6 +2128,68 @@ fn email_paper(body: impl IntoElement, appearance: EmailBodyAppearance, cx: &App
         .child(body)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MessageHeaderDetails {
+    from: Address,
+    reply_to: Option<Address>,
+    to: Vec<Address>,
+    cc: Vec<Address>,
+    bcc: Vec<Address>,
+    full_date: String,
+    subject: String,
+    account: Option<String>,
+}
+
+impl MessageHeaderDetails {
+    fn from_message(
+        m: &Message,
+        owner: &Address,
+        account_count: usize,
+        zone: &overlook_core::tz::TimeZone,
+    ) -> Self {
+        let from = if m.is_outgoing { owner.clone() } else { m.from.clone() };
+        let reply_to = m
+            .reply_to
+            .as_ref()
+            .filter(|rt| !rt.email.eq_ignore_ascii_case(&from.email))
+            .cloned();
+        let to = if m.to.is_empty() {
+            vec![owner.clone()]
+        } else {
+            m.to.clone()
+        };
+        let base_date = overlook_core::time::format_full(m.date, zone);
+        let tz_abbr = overlook_core::tz::in_zone(m.date, zone)
+            .strftime("%Z")
+            .to_string();
+        let full_date = if !tz_abbr.is_empty() && !base_date.contains(&tz_abbr) {
+            format!("{base_date} {tz_abbr}")
+        } else {
+            base_date
+        };
+        let account = (account_count > 1).then(|| format_header_address(owner));
+        Self {
+            from,
+            reply_to,
+            to,
+            cc: m.cc.clone(),
+            bcc: m.bcc.clone(),
+            full_date,
+            subject: m.subject.trim().to_owned(),
+            account,
+        }
+    }
+}
+
+fn format_header_address(addr: &Address) -> String {
+    match &addr.name {
+        Some(name) if !name.trim().is_empty() && !name.trim().eq_ignore_ascii_case(&addr.email) => {
+            format!("{} <{}>", name.trim(), addr.email)
+        }
+        _ => addr.email.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1951,5 +2259,56 @@ mod tests {
             super::sent_receipts_banner_title(&[confirmed.clone(), confirmed]),
             "Read receipts from recipients' mail clients"
         );
+    }
+
+    #[test]
+    fn expanded_header_details_show_all_recipients_and_dedup_reply_to() {
+        let owner = overlook_core::Address::named("Jason", "jason@example.com");
+        let m = overlook_core::Message {
+            id: overlook_core::MessageId::from("m1"),
+            account_id: overlook_core::AccountId::from("acct"),
+            conversation_id: overlook_core::ConversationId::from("c1"),
+            provider_id: None,
+            from: overlook_core::Address::named("Alice Chen", "alice@example.com"),
+            to: (0..8)
+                .map(|i| overlook_core::Address::named(&format!("Recip {i}"), &format!("r{i}@example.com")))
+                .collect(),
+            cc: vec![overlook_core::Address::named("Escrow", "escrow@example.com")],
+            bcc: vec![overlook_core::Address::new(None, "audit@example.com")],
+            reply_to: Some(overlook_core::Address::named("Alice Reply", "reply@example.com")),
+            subject: "Full Header Subject".into(),
+            snippet: String::new(),
+            body: overlook_core::Body::default(),
+            date: overlook_core::tz::parse_rfc3339("2026-12-04T15:00:00Z").unwrap(),
+            is_read: true,
+            is_starred: false,
+            is_outgoing: false,
+            label_ids: std::collections::BTreeSet::new(),
+            attachments: Vec::new(),
+            rfc_message_id: None,
+            in_reply_to: None,
+            references: Vec::new(),
+            category: None,
+            is_important: false,
+            focus_override: None,
+            invitation: None,
+            read_receipt: None,
+        };
+        let details = super::MessageHeaderDetails::from_message(&m, &owner, 2, &overlook_core::tz::TimeZone::UTC);
+        assert_eq!(details.to.len(), 8);
+        assert_eq!(details.cc.len(), 1);
+        assert_eq!(details.bcc.len(), 1);
+        assert_eq!(details.reply_to.as_ref().map(|a| a.email.as_str()), Some("reply@example.com"));
+        assert_eq!(details.account.as_deref(), Some("Jason <jason@example.com>"));
+        assert!(details.full_date.contains("2026") && details.full_date.contains("UTC"), "{}", details.full_date);
+        assert_eq!(super::format_header_address(&details.from), "Alice Chen <alice@example.com>");
+        assert_eq!(super::format_header_address(&details.bcc[0]), "audit@example.com");
+
+        // Reply-To matching From is omitted; single-account hides Account row.
+        let mut same_rt = m;
+        same_rt.reply_to = Some(overlook_core::Address::named("Alice", "ALICE@example.com"));
+        let compact_acct = super::MessageHeaderDetails::from_message(&same_rt, &owner, 1, &overlook_core::tz::TimeZone::UTC);
+        assert_eq!(compact_acct.reply_to, None);
+        assert_eq!(compact_acct.account, None);
     }
 }
