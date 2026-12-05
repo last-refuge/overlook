@@ -1385,20 +1385,21 @@ impl ImapProvider {
         })
     }
 
-    /// `UID SEARCH TEXT` for every word, folder by folder (Inbox first, Spam and Trash
-    /// skipped), newest UIDs first within a folder, up to `limit` provider ids.
-    fn search_server(&self, query: &str, limit: usize) -> Result<Vec<ProviderId>, ProviderError> {
-        let words: Vec<String> = query.split_whitespace().map(|w| w.trim_matches('"').to_owned()).filter(|w| !w.is_empty()).collect();
-        if words.is_empty() || limit == 0 {
+    /// `UID SEARCH` translating plain words and structured search filters folder by folder
+    /// (Inbox first, Spam and Trash skipped), newest UIDs first within a folder, up to
+    /// `limit` provider ids.
+    fn search_server(&self, account_email: &str, query: &str, limit: usize) -> Result<Vec<ProviderId>, ProviderError> {
+        if limit == 0 {
             return Ok(Vec::new());
         }
+        let now_ms = overlook_core::time::now();
         self.with_session(|conn| {
             if conn.folders.is_empty() {
                 let listed = conn.list_folders()?;
                 let classified = folders::classify(&listed, self.servers.imap.as_ref());
                 conn.remember_folders(&classified);
             }
-            let criteria = search_criteria(&words, conn.caps.literal_plus);
+            let criteria = structured_search_criteria(query, account_email, conn.caps.literal_plus, now_ms);
             if criteria.is_empty() {
                 return Ok(Vec::new());
             }
@@ -2118,6 +2119,132 @@ fn quote_mailbox(name: &str) -> String {
 /// need `CHARSET UTF-8` and a literal, which is only sent when the server takes
 /// non-synchronising literals (`{n+}`); otherwise those words are left out. Empty when
 /// nothing can be searched.
+/// Translates structured search filters and text terms into RFC 3501 `SEARCH` criteria.
+pub fn structured_search_criteria(
+    query: &str,
+    account_email: &str,
+    literal_plus: bool,
+    now_ms: overlook_core::time::Timestamp,
+) -> String {
+    use overlook_core::search::{
+        parse_query, resolve_date_range, resolve_relative_duration_ms, HasFilter, IsFilter, SearchFilter,
+    };
+
+    let parsed = parse_query(query);
+    if parsed.is_empty() {
+        return String::new();
+    }
+    if parsed.is_plain_positive_text_only() {
+        let words: Vec<String> = query
+            .split_whitespace()
+            .map(|w| w.trim_matches('"').to_owned())
+            .filter(|w| !w.is_empty())
+            .collect();
+        return search_criteria(&words, literal_plus);
+    }
+
+    let mut non_ascii = false;
+    let encode_str = |s: &str, non_ascii: &mut bool| -> Option<String> {
+        let clean = s.replace('\0', "");
+        if clean.is_empty() {
+            return None;
+        }
+        if clean.is_ascii() {
+            Some(quote_mailbox(&clean))
+        } else if literal_plus {
+            *non_ascii = true;
+            Some(format!("{{{}+}}\r\n{}", clean.len(), clean))
+        } else {
+            None
+        }
+    };
+    let resolve_person = |pattern: &str| -> String {
+        if pattern.eq_ignore_ascii_case("me") && !account_email.is_empty() {
+            account_email.to_owned()
+        } else {
+            pattern.to_owned()
+        }
+    };
+    let imap_date = |ts: overlook_core::time::Timestamp| -> String {
+        let d = overlook_core::tz::local_date(ts);
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let m = MONTHS[(d.month() as usize).saturating_sub(1).min(11)];
+        format!("{:02}-{m}-{:04}", d.day(), d.year())
+    };
+
+    let mut branch_exprs: Vec<String> = Vec::new();
+    for branch in &parsed.branches {
+        if branch.is_empty() {
+            continue;
+        }
+        let mut terms: Vec<String> = Vec::new();
+        for t in &branch.terms {
+            if let Some(arg) = encode_str(&t.value, &mut non_ascii) {
+                let crit = format!("TEXT {arg}");
+                terms.push(if t.negated { format!("NOT ({crit})") } else { crit });
+            }
+        }
+        for pred in &branch.filters {
+            let crit: Option<String> = match &pred.filter {
+                SearchFilter::From { raw, .. } => encode_str(&resolve_person(raw), &mut non_ascii).map(|v| format!("FROM {v}")),
+                SearchFilter::To { raw, .. } => encode_str(&resolve_person(raw), &mut non_ascii).map(|v| format!("TO {v}")),
+                SearchFilter::Cc { raw, .. } => encode_str(&resolve_person(raw), &mut non_ascii).map(|v| format!("CC {v}")),
+                SearchFilter::Bcc { raw, .. } => encode_str(&resolve_person(raw), &mut non_ascii).map(|v| format!("BCC {v}")),
+                SearchFilter::Participant { raw, .. } => encode_str(&resolve_person(raw), &mut non_ascii)
+                    .map(|v| format!("(OR FROM {v} (OR TO {v} CC {v}))")),
+                SearchFilter::Subject { raw, .. } => encode_str(raw, &mut non_ascii).map(|v| format!("SUBJECT {v}")),
+                SearchFilter::Filename { raw, .. } => encode_str(raw, &mut non_ascii).map(|v| format!("TEXT {v}")),
+                SearchFilter::Has { kind, .. } => match kind {
+                    HasFilter::Star => Some("FLAGGED".to_owned()),
+                    HasFilter::Attachment | HasFilter::Invite => None,
+                },
+                SearchFilter::Is { kind, .. } => match kind {
+                    IsFilter::Unread => Some("UNSEEN".to_owned()),
+                    IsFilter::Read => Some("SEEN".to_owned()),
+                    IsFilter::Starred => Some("FLAGGED".to_owned()),
+                    IsFilter::Important | IsFilter::Sent | IsFilter::Snoozed => None,
+                },
+                SearchFilter::In { .. } => None,
+                SearchFilter::After { raw } => resolve_date_range(raw, now_ms).map(|(s, _)| format!("SINCE {}", imap_date(s))),
+                SearchFilter::Before { raw } => resolve_date_range(raw, now_ms).map(|(s, _)| format!("BEFORE {}", imap_date(s))),
+                SearchFilter::On { raw } => resolve_date_range(raw, now_ms)
+                    .map(|(s, e)| format!("SINCE {} BEFORE {}", imap_date(s), imap_date(e))),
+                SearchFilter::NewerThan { raw } => {
+                    resolve_relative_duration_ms(raw).map(|d| format!("SINCE {}", imap_date(now_ms.saturating_sub(d))))
+                }
+                SearchFilter::OlderThan { raw } => {
+                    resolve_relative_duration_ms(raw).map(|d| format!("BEFORE {}", imap_date(now_ms.saturating_sub(d))))
+                }
+                SearchFilter::Larger { bytes, .. } => Some(format!("LARGER {bytes}")),
+                SearchFilter::Smaller { bytes, .. } => Some(format!("SMALLER {bytes}")),
+            };
+            if let Some(c) = crit {
+                terms.push(if pred.negated { format!("NOT ({c})") } else { c });
+            }
+        }
+        if !terms.is_empty() {
+            branch_exprs.push(terms.join(" "));
+        }
+    }
+
+    if branch_exprs.is_empty() {
+        return String::new();
+    }
+    let body = if branch_exprs.len() == 1 {
+        branch_exprs.pop().unwrap()
+    } else {
+        let mut iter = branch_exprs.into_iter().rev();
+        let mut acc = iter.next().unwrap();
+        for b in iter {
+            acc = format!("OR ({b}) ({acc})");
+        }
+        acc
+    };
+    format!("{}{body}", if non_ascii { "CHARSET UTF-8 " } else { "" })
+}
+
 pub fn search_criteria(words: &[String], literal_plus: bool) -> String {
     let mut terms: Vec<String> = Vec::new();
     let mut non_ascii = false;
@@ -2337,9 +2464,10 @@ impl MailProvider for ImapProvider {
         Box::pin(async move { self.mcp_mail_search_in_folder(&folder, &query, limit, deadline) })
     }
 
-    fn search(&self, _account: &Account, query: &str, limit: usize) -> BoxFuture<'_, Result<Vec<ProviderId>, ProviderError>> {
+    fn search(&self, account: &Account, query: &str, limit: usize) -> BoxFuture<'_, Result<Vec<ProviderId>, ProviderError>> {
+        let email = account.email.clone();
         let query = query.to_owned();
-        Box::pin(async move { self.search_server(&query, limit) })
+        Box::pin(async move { self.search_server(&email, &query, limit) })
     }
 
     fn send(&self, account: &Account, draft: &Draft, context: SendContext) -> BoxFuture<'_, Result<SentReceipt, ProviderError>> {
@@ -2435,6 +2563,23 @@ mod unit {
         assert_eq!(search_criteria(&words(&["café"]), true), "CHARSET UTF-8 TEXT {5+}\r\ncafé");
         assert_eq!(search_criteria(&words(&["café", "bill"]), false), "TEXT \"bill\"", "a non-ASCII word is dropped without LITERAL+");
         assert_eq!(search_criteria(&words(&["café"]), false), "");
+    }
+
+    #[test]
+    fn structured_search_criteria_translates_compound_filters_and_or() {
+        let now_ms = overlook_core::tz::parse_rfc3339("2026-12-04T15:00:00Z").unwrap();
+        let c1 = structured_search_criteria(
+            "to:howard.rouse@mortgageautomator.com subject:\"Closing Disclosure\" is:unread -from:me",
+            "jason@example.com",
+            false,
+            now_ms,
+        );
+        assert_eq!(
+            c1,
+            "TO \"howard.rouse@mortgageautomator.com\" SUBJECT \"Closing Disclosure\" UNSEEN NOT (FROM \"jason@example.com\")"
+        );
+        let c2 = structured_search_criteria("is:starred OR larger:1m", "jason@example.com", false, now_ms);
+        assert_eq!(c2, "OR (FLAGGED) (LARGER 1048576)");
     }
 
     #[test]

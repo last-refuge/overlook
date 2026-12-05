@@ -152,12 +152,55 @@ impl MailWindow {
         let active_account = active_acct.id;
         let this_header = cx.entity().downgrade();
         let search_hint = self.shortcut_hint(ShortcutAction::FocusSearch);
+        let search_autocomplete_open = self.search_autocomplete.open;
+        let has_search_suggestions = !self.search_autocomplete.suggestions.is_empty();
+        let search_dropdown = self.render_search_dropdown(cx);
         let search: AnyElement = match self.module {
-            Module::Mail => Input::new(&self.search_input)
-                .prefix(icon("search").size(px(16.)).text_color(p.muted))
-                .suffix(kbd(search_hint, &p))
-                .cleanable(true)
-                .into_any_element(),
+            Module::Mail => gpui_kit::base::Popup::new(
+                "mail-search-popup",
+                div()
+                    .w_full()
+                    .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        if !search_autocomplete_open {
+                            return;
+                        }
+                        match event.keystroke.key.as_str() {
+                            "down" if has_search_suggestions => {
+                                this.move_search_suggestion(1, cx);
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }
+                            "up" if has_search_suggestions => {
+                                this.move_search_suggestion(-1, cx);
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }
+                            "tab" if has_search_suggestions => {
+                                if this.accept_search_suggestion(None, window, cx) {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                }
+                            }
+                            "escape" => {
+                                this.close_search_autocomplete(cx);
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(
+                        Input::new(&self.search_input)
+                            .prefix(icon("search").size(px(16.)).text_color(p.muted))
+                            .suffix(kbd(search_hint, &p))
+                            .cleanable(true),
+                    ),
+            )
+            .w_full()
+            .anchor(Anchor::TopLeft)
+            .offset(px(6.))
+            .when_some(search_dropdown, |popup, content| popup.content(content))
+            .into_any_element(),
             Module::Contacts => Input::new(&self.contact_search)
                 .prefix(icon("search").size(px(16.)).text_color(p.muted))
                 .suffix(kbd(search_hint, &p))
