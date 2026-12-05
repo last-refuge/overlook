@@ -3948,7 +3948,7 @@ impl MailWindow {
             return;
         }
         let store = self.store.clone();
-        let appearance = cx.palette().email_body_appearance(!self.prefs.light_message_body);
+        let appearance = cx.palette().email_body_appearance(self.prefs.dark_message_body);
         let fonts = self.prefs.fonts.clone();
         self.prerender = Some(cx.spawn(async move |this, cx| {
             // Let the open message paint and quick j/k runs settle before starting.

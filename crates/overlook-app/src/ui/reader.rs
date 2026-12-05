@@ -141,7 +141,7 @@ impl MailWindow {
         cx: &mut Context<Self>,
     ) -> (AnyElement, usize) {
         let reading = key.starts_with("message-");
-        let appearance = cx.palette().email_body_appearance(reading && !self.prefs.light_message_body);
+        let appearance = cx.palette().email_body_appearance(reading && self.prefs.dark_message_body);
         if reading && !self.live_browser_messages.borrow().contains(&key) {
             return (self.message_text_fallback(original, &key, appearance, cx), 0);
         }
@@ -457,7 +457,7 @@ impl MailWindow {
     }
 
     fn toggle_message_body_appearance(&mut self, cx: &mut Context<Self>) {
-        self.prefs.light_message_body = !self.prefs.light_message_body;
+        self.prefs.dark_message_body = !self.prefs.dark_message_body;
         self.save_prefs(cx);
     }
 
@@ -547,7 +547,7 @@ impl MailWindow {
             .map(|l| (overlook_core::sidebar::folder_title(&l.name).to_owned(), p.label_color(l.color.as_deref())))
             .collect();
         let newest = self.thread.iter().max_by_key(|m| m.date).cloned();
-        let dark_body = p.email_body_appearance(!self.prefs.light_message_body).dark;
+        let dark_body = p.email_body_appearance(self.prefs.dark_message_body).dark;
         let body_theme_label = if dark_body { "Use light message body" } else { "Use dark message body" };
 
         let header = v_flex()
@@ -889,7 +889,7 @@ impl MailWindow {
         let owner = self.owner();
         let allow_remote = self.remote_allowed.contains(&m.id) || self.prefs.remote_images == RemoteImages::Allow;
         let (body_view, remote_resources) = if plain_text || (m.body.html.is_none() && m.body.text.as_deref().is_some_and(|t| !t.trim().is_empty())) {
-            (self.native_text_body(m, p.email_body_appearance(!self.prefs.light_message_body), cx), 0)
+            (self.native_text_body(m, p.email_body_appearance(self.prefs.dark_message_body), cx), 0)
         } else {
             let content_rev = self.thread_revision.wrapping_mul(31) ^ self.thread_history_revision;
             self.browser_message_body(

@@ -1325,9 +1325,9 @@ impl MailWindow {
             )
             .child(setting_row(
                 "Message body",
-                "In a dark theme, show messages in the theme's colors or on light paper. Light themes always use light paper.",
-                choice(&[("Match theme", false), ("Always light paper", true)], prefs.light_message_body, cx, |this, v, _w, cx| {
-                    this.prefs.light_message_body = v;
+                "In a dark theme, keep message bodies on light paper or match the theme's colors. Light themes always use light paper.",
+                choice(&[("Light paper", false), ("Match theme", true)], prefs.dark_message_body, cx, |this, v, _w, cx| {
+                    this.prefs.dark_message_body = v;
                     this.save_prefs(cx);
                     cx.notify();
                 }),
@@ -2510,7 +2510,7 @@ pub(crate) static SETTINGS_INDEX: &[SettingEntry] = &[
     entry(AC, "Sign out", "Sign out of this account", "Deletes the stored sign-in.", "log out logout revoke keyring"),
     entry(AC, "Remove", "Remove this account from this device", "Deletes downloaded mail, events, drafts, and stored sign-in.", "delete account"),
     entry(GE, "Appearance", "Theme", "Follow system picks Light or Dark from your desktop setting.", "dark light mode appearance colors omarchy"),
-    entry(GE, "Appearance", "Message body", "In a dark theme, show messages in the theme's colors or on light paper.", "email paper dark light colors reading"),
+    entry(GE, "Appearance", "Message body", "In a dark theme, keep message bodies on light paper or match the theme's colors.", "email paper dark light colors reading"),
     entry(GE, "Appearance", "Density", "Compact fits more messages on screen.", "compact comfortable spacing"),
     entry(GE, "Appearance", "Reading pane", "On the right or below the list.", "layout preview pane bottom right"),
     entry(GE, "Appearance", "Fonts and text size", "Customize fonts and text sizes across Overlook.", "typography typeface font size zoom scale"),

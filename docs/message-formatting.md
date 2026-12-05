@@ -86,13 +86,12 @@ printing projection; it is not yet guaranteed to match the new inline surface.
 - Remote consent remains an explicit per-message choice or the global **Remote
   content** preference. The legacy persisted preference key remains compatible.
 
-Message bodies match the app theme. In a light theme they use white paper with dark text.
-In a dark theme they use the theme's dark colors, and switching the theme in Settings (or
-the desktop theme, when following the system) re-renders open messages in the new colors.
-**Settings → General → Appearance → Message body** offers **Always light paper** instead,
-and the reading pane's sun/moon button (shown in dark themes) switches the same choice. The
-choice is saved across messages and windows. Older saved preferences, which made dark
-bodies an opt-in, are not carried over: everyone starts on **Match theme** once.
+Email paper defaults to white with dark text (**Light paper**). In a dark theme,
+**Settings → General → Appearance → Message body** (**Match theme**) and the reading
+pane's sun/moon button switch message bodies between light paper and the theme's dark
+colors; switching the theme in Settings (or the desktop theme, when following the system)
+re-renders open messages in the updated colors. The choice is saved across messages and
+windows.
 Chromium uses the chosen color scheme for message HTML. In dark mode, flat white and
 near-black sections take on the theme's background, with an outline and the same padding
 as light paper. Native gutters, plain text, and loading and fallback content use matching
