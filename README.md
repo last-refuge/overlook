@@ -252,7 +252,9 @@ their own Google Cloud project can use it instead:
    `gmail.modify`, `gmail.send`, `gmail.settings.basic`, `calendar.events`, `calendar.readonly`,
    `contacts`, `contacts.other.readonly`, `openid`, `userinfo.email`.
 3. Create an OAuth client of type **Desktop app**, download its JSON, and save it as
-   `~/.config/overlook/google-oauth-client.json`. When that file exists, Overlook signs in with it.
+   `google-oauth-client.json` in Overlook's config folder: `~/.config/overlook/` on Linux, or
+   `~/Library/Application Support/ai.Last-Refuge.Overlook/` on macOS. When that file exists, Overlook signs
+   in with it.
 
 In Google's *Testing* mode you will be asked to sign in again every seven days. Accounts signed in with one client
 need to sign in again after switching to the other, because Google only refreshes a sign-in through the client
@@ -277,7 +279,8 @@ accounts set up as POP3 need POP turned on in Outlook.com's settings.
 There's nothing to set up first: Overlook comes with Last Refuge's Microsoft app registration built in, so a fresh
 install can sign in straight away. To use your own registration instead, register a public client in Microsoft
 Entra (redirect URI `http://localhost`, personal and work accounts) and save
-`{"client_id": "<application id>"}` as `~/.config/overlook/microsoft-oauth-client.json` (add `"tenant"` to limit
+`{"client_id": "<application id>"}` as `microsoft-oauth-client.json` in the same config folder as the Google client
+file above (add `"tenant"` to limit
 sign-in to one directory; it defaults to `common`). That file takes priority over the built-in registration, and
 Settings → About shows which one is in use. Packagers can build in their own with `OVERLOOK_MICROSOFT_CLIENT_ID`.
 The [Microsoft account notes](llm-docs/microsoft-mail.md#the-app-registration) have the details.
