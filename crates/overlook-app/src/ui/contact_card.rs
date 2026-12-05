@@ -369,7 +369,7 @@ impl MailWindow {
         let p = *cx.palette();
         let to: Vec<Address> = if m.to.is_empty() { vec![self.owner()] } else { m.to.clone() };
         let total = to.len() + m.cc.len();
-        let expanded = self.recipients_expanded.contains(&m.id);
+        let expanded = self.header_expanded.contains(&m.id);
         let shown = visible_recipients(total, expanded);
         let mut line = h_flex().flex_wrap().items_baseline().gap_x(px(5.)).gap_y(px(1.)).text_size(crate::ui::ui_px(12.)).text_color(p.muted).child("to");
         let mut previous_was_to = true;
@@ -390,15 +390,13 @@ impl MailWindow {
             let trigger = self.contact_trigger(&format!("rcpt-{i}"), &m.id, who, label, cx);
             line = line.child(h_flex().items_baseline().child(trigger).when(i + 1 < shown && !last_of_group, |d| d.child(",")));
         }
-        if total > RECIPIENTS_SHOWN + 1 {
+        if total > RECIPIENTS_SHOWN + 1 && !expanded {
             let id = m.id.clone();
-            let text = if expanded { "show fewer".to_owned() } else { format!("+{} more", total - shown) };
+            let text = format!("+{} more", total - shown);
             line = line.child(
                 div().id(SharedString::from(format!("rcpt-more-{}", m.id))).cursor_pointer().text_color(p.accent).child(text).on_click(cx.listener(move |this, _, _window, cx| {
                     cx.stop_propagation();
-                    if !this.recipients_expanded.remove(&id) {
-                        this.recipients_expanded.insert(id.clone());
-                    }
+                    this.header_expanded.insert(id.clone());
                     cx.notify();
                 })),
             );
@@ -413,8 +411,10 @@ impl MailWindow {
             return None;
         }
         let who = std::iter::once(&m.from)
+            .chain(m.reply_to.iter())
             .chain(&m.to)
             .chain(&m.cc)
+            .chain(&m.bcc)
             .find(|a| a.email.eq_ignore_ascii_case(email))
             .cloned()
             .or_else(|| email.eq_ignore_ascii_case(&self.account.email).then(|| self.owner()))?;

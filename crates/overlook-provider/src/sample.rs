@@ -230,18 +230,20 @@ impl MailProvider for SampleProvider {
 
     fn search(&self, account: &Account, query: &str, limit: usize) -> BoxFuture<'_, Result<Vec<ProviderId>, ProviderError>> {
         let account = account.clone();
-        let needle = query.to_ascii_lowercase();
+        let query = query.to_owned();
         Box::pin(async move {
             self.require_online()?;
             self.sleep().await;
-            let snapshot = sample_mailbox(&account, overlook_core::time::now());
+            let parsed = overlook_core::search::parse_query(&query);
+            if parsed.is_empty() {
+                return Ok(Vec::new());
+            }
+            let now_ms = overlook_core::time::now();
+            let snapshot = sample_mailbox(&account, now_ms);
             let mut hits: Vec<&Message> = snapshot
                 .messages
                 .iter()
-                .filter(|m| {
-                    let hay = format!("{} {} {} {}", m.subject, m.from.email, m.from.name.clone().unwrap_or_default(), m.body.text.clone().unwrap_or_default()).to_ascii_lowercase();
-                    needle.split_whitespace().all(|w| hay.contains(w))
-                })
+                .filter(|m| parsed.matches_message(m, &account.email, &snapshot.labels, false, now_ms))
                 .collect();
             hits.sort_by_key(|m| std::cmp::Reverse(m.date));
             Ok(hits.into_iter().filter_map(|m| m.provider_id.clone()).take(limit).collect())

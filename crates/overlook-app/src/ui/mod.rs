@@ -24,6 +24,7 @@ mod list;
 mod list_menu;
 #[cfg(target_os = "macos")]
 mod macos_menu;
+mod search;
 mod settings;
 mod shortcuts;
 mod signature;
@@ -721,6 +722,7 @@ pub struct MailWindow {
     unread_selection: Option<ConversationRef>,
     search_input: Entity<InputState>,
     search_query: String,
+    search_autocomplete: search::SearchAutocompleteState,
     search_coverage: String,
     /// Cached local search coverage sentence for the active query.
     local_search_coverage: String,
@@ -809,6 +811,7 @@ pub struct MailWindow {
     thread_history_pending: bool,
     live_browser_messages: std::cell::RefCell<HashSet<String>>,
     expanded: BTreeSet<MessageId>,
+    header_expanded: BTreeSet<MessageId>,
     remote_allowed: BTreeSet<MessageId>,
     remote_allowed_order: VecDeque<MessageId>,
     /// Attachment ids confirmed present on disk for the open thread.
@@ -822,8 +825,6 @@ pub struct MailWindow {
     /// The name whose card is pinned under a message header: the message and the lower-cased
     /// address.
     pub(crate) contact_card: Option<(MessageId, String)>,
-    /// Messages whose recipient list is shown in full rather than as "+N more".
-    recipients_expanded: BTreeSet<MessageId>,
     /// Lower-cased address → position in `contacts`.
     contact_index: HashMap<String, usize>,
     /// Contacts loaded in the background from other accounts, cached per account so syncing
@@ -1061,7 +1062,7 @@ impl MailWindow {
             providers.insert(offline.id.clone(), providers::offline_providers());
         }
         if !detached { cx.set_global(AppearanceGlobal(appearance)); }
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search mail"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search mail (to:, from:, subject:, has:…)"));
         let contact_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search contacts"));
         let mut subs = Vec::new();
         tracing::debug!("startup: accounts loaded after {} ms", crate::since_start_ms());
@@ -1080,12 +1081,37 @@ impl MailWindow {
             }
         }));
         subs.push(cx.subscribe_in(&search_input, window, |this, state, event: &InputEvent, window, cx| match event {
+            InputEvent::Focus => {
+                this.search_autocomplete.open = true;
+                this.search_autocomplete.snapshot_value.clear();
+                this.refresh_search_suggestions(window, cx);
+            }
+            InputEvent::Blur => this.close_search_autocomplete(cx),
             InputEvent::Change => {
                 let value = state.read(cx).value().to_string();
+                this.search_autocomplete.open = true;
                 this.set_search(value, window, cx);
+                this.refresh_search_suggestions(window, cx);
             }
-            InputEvent::PressEnter { .. } => this.list_focus.focus(window, cx),
-            _ => {}
+            InputEvent::AcceptSuggestion => {
+                this.accept_search_suggestion(None, window, cx);
+            }
+            InputEvent::PressEnter { .. } => {
+                if this.search_autocomplete.open
+                    && this.search_autocomplete.user_navigated
+                    && !this.search_autocomplete.suggestions.is_empty()
+                {
+                    this.accept_search_suggestion(None, window, cx);
+                } else {
+                    this.close_search_autocomplete(cx);
+                    this.list_focus.focus(window, cx);
+                }
+            }
+        }));
+        subs.push(cx.observe_in(&search_input, window, |this, state, window, cx| {
+            if this.search_autocomplete.open && state.read(cx).focus_handle(cx).is_focused(window) {
+                this.refresh_search_suggestions(window, cx);
+            }
         }));
         subs.push(window.observe_window_appearance(|window, cx| {
             let pref = cx.global::<AppearanceGlobal>().0;
@@ -1157,6 +1183,7 @@ impl MailWindow {
             unread_selection: None,
             search_input,
             search_query: String::new(),
+            search_autocomplete: search::SearchAutocompleteState::default(),
             search_coverage: String::new(),
             local_search_coverage: String::new(),
             local_search_hits: None,
@@ -1209,6 +1236,7 @@ impl MailWindow {
             thread_history_pending: false,
             live_browser_messages: Default::default(),
             expanded: BTreeSet::new(),
+            header_expanded: BTreeSet::new(),
             remote_allowed: BTreeSet::new(),
             remote_allowed_order: VecDeque::new(),
             downloaded_attachments: HashSet::new(),
@@ -1218,7 +1246,6 @@ impl MailWindow {
             browser_retry_missed: false,
             quick_look: None,
             contact_card: None,
-            recipients_expanded: BTreeSet::new(),
             contact_index: HashMap::new(),
             other_contacts_by_account: HashMap::new(),
             other_contacts: Vec::new(),
@@ -1718,13 +1745,14 @@ impl MailWindow {
                 self.switch_account(back.id, window, cx);
             }
         }
-        if !self.all_inboxes || !self.search_query.trim().is_empty() {
+        if !self.all_inboxes || self.has_active_search() {
             self.unread_selection = None;
         }
         if !self.search_query.is_empty() {
             self.search_query.clear();
             self.local_search_hits = None;
             self.local_search_coverage.clear();
+            self.close_search_autocomplete(cx);
             let input = self.search_input.clone();
             input.update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -1751,6 +1779,7 @@ impl MailWindow {
             self.set_selected(self.conversations.first().map(ConversationRef::of));
             self.marked.clear();
             self.expanded.clear();
+            self.header_expanded.clear();
             self.load_thread(cx);
             self.fetch_conversation_extras(window, cx);
         }
@@ -2037,10 +2066,12 @@ impl MailWindow {
         self.outbox_preview = None;
         self.thread.clear();
         self.expanded.clear();
+        self.header_expanded.clear();
         self.local_search_hits = None;
         self.local_search_coverage.clear();
         if !self.search_query.is_empty() {
             self.search_query.clear();
+            self.close_search_autocomplete(cx);
             let input = self.search_input.clone();
             input.update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -2236,6 +2267,7 @@ impl MailWindow {
         self.outbox_selected = None;
         self.thread.clear();
         self.expanded.clear();
+        self.header_expanded.clear();
         self.mail_index = MailIndex::default();
         self.mail_index_account = None;
         self.reload(cx);
@@ -2703,7 +2735,7 @@ impl MailWindow {
         let owner = self.account.email.clone();
         self.labels = self.mail_index.labels().to_vec();
         let focus = self.inbox_focus();
-        let searching = !self.search_query.trim().is_empty();
+        let searching = self.has_active_search();
         self.conversations = if searching {
             self.search_results()
         } else if self.all_inboxes_active() {
@@ -3084,6 +3116,7 @@ impl MailWindow {
             self.set_selected(self.conversations.first().map(ConversationRef::of));
             self.marked.clear();
             self.expanded.clear();
+            self.header_expanded.clear();
             self.load_thread(cx);
         }
         self.list_focus.focus(window, cx);
@@ -3607,7 +3640,7 @@ impl MailWindow {
     // ------------------------------------------------------------ navigation
 
     fn select_view(&mut self, view: MailboxView, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view != view || self.all_inboxes || !self.search_query.trim().is_empty() {
+        if self.view != view || self.all_inboxes || self.has_active_search() {
             self.unread_selection = None;
         }
         self.all_inboxes = false;
@@ -3615,6 +3648,7 @@ impl MailWindow {
             self.search_query.clear();
             self.local_search_hits = None;
             self.local_search_coverage.clear();
+            self.close_search_autocomplete(cx);
             let input = self.search_input.clone();
             input.update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -3636,11 +3670,16 @@ impl MailWindow {
             self.set_selected(self.conversations.first().map(ConversationRef::of));
             self.marked.clear();
             self.expanded.clear();
+            self.header_expanded.clear();
             self.load_thread(cx);
             self.fetch_conversation_extras(window, cx);
         }
         self.list_focus.focus(window, cx);
         cx.notify();
+    }
+
+    pub(super) fn has_active_search(&self) -> bool {
+        !overlook_core::search::parse_query(&self.search_query).is_empty()
     }
 
     fn set_filter(&mut self, filter: ListFilter, window: &mut Window, cx: &mut Context<Self>) {
@@ -3661,7 +3700,7 @@ impl MailWindow {
         self.search_query = query;
         self.search_generation += 1;
         self.online_search = OnlineSearch::Idle;
-        if self.search_query.trim().is_empty() {
+        if !self.has_active_search() {
             self.local_search_hits = None;
             self.local_search_coverage.clear();
             self.refresh_mail();
@@ -3713,7 +3752,7 @@ impl MailWindow {
                 this.local_search_hits = Some((generation, hits));
                 this.local_search_coverage = coverage;
                 this.refresh_mail();
-                if !this.search_query.is_empty() && this.selected_summary().is_none() {
+                if this.has_active_search() && this.selected_summary().is_none() {
                     this.set_selected(this.conversations.first().map(ConversationRef::of));
                     this.marked.clear();
                     this.load_thread(cx);
@@ -3747,7 +3786,7 @@ impl MailWindow {
             return;
         }
         let query = self.search_query.trim().to_owned();
-        if query.chars().count() < 2 {
+        if query.chars().count() < 2 || !self.has_active_search() {
             return;
         }
         let generation = self.search_generation;
@@ -3840,6 +3879,7 @@ impl MailWindow {
         }
         self.outbox_selected = None;
         self.expanded.clear();
+        self.header_expanded.clear();
         self.reader_scroll.set_offset(point(px(0.), px(0.)));
         self.set_selected(id);
         self.marked.clear();
@@ -4295,6 +4335,7 @@ impl MailWindow {
         }
         self.outbox_selected = None;
         self.expanded.clear();
+        self.header_expanded.clear();
         self.reader_scroll.set_offset(point(px(0.), px(0.)));
         self.set_selected(id);
         if !keep_marked {
@@ -4718,7 +4759,7 @@ impl MailWindow {
     /// conversations whatever folder the search began in, so there the newest message
     /// outside Trash is starred, which keeps the conversation in Starred.
     fn star_view(&self) -> MailboxView {
-        if self.all_inboxes_active() || !self.search_query.trim().is_empty() {
+        if self.all_inboxes_active() || self.has_active_search() {
             MailboxView::Kind(LabelKind::Inbox)
         } else {
             self.view.clone()
@@ -5269,7 +5310,10 @@ impl MailWindow {
         } else if !self.marked.is_empty() {
             self.marked.clear();
             cx.notify();
+        } else if self.search_autocomplete.open {
+            self.close_search_autocomplete(cx);
         } else if !self.search_query.is_empty() {
+            self.close_search_autocomplete(cx);
             let input = self.search_input.clone();
             input.update(cx, |s, cx| s.set_value("", window, cx));
             self.set_search(String::new(), window, cx);
