@@ -391,12 +391,13 @@ impl MailWindow {
         let fp = body_fingerprint(&m.body);
         let cached = self.plain_text_html_cache.borrow().get(&m.id).filter(|view| view.fp == fp).cloned();
         let view = cached.unwrap_or_else(|| {
+            // Built once per body: it is cached at once (as the final view without HTML, or
+            // until the background replaces it), so later frames reuse it instead of
+            // rebuilding the text and copying the body again.
             let interim = NativeText::new(fp, text.unwrap_or(&m.snippet), false);
-            match m.body.html.as_deref() {
-                Some(html) => self.convert_html_text(m.id.clone(), fp, text.map(str::to_owned), html.to_owned(), m.snippet.clone(), cx),
-                None => {
-                    self.plain_text_html_cache.borrow_mut().insert(m.id.clone(), interim.clone());
-                }
+            self.plain_text_html_cache.borrow_mut().insert(m.id.clone(), interim.clone());
+            if let Some(html) = m.body.html.as_deref() {
+                self.convert_html_text(&m.id, fp, text, html, &m.snippet, cx);
             }
             interim
         });
@@ -426,11 +427,13 @@ impl MailWindow {
     /// Picks and converts a message's reading text in the background (a full, bounded HTML5
     /// parse is too slow for a frame) and caches it for `native_text_body`. Deduplicated per
     /// message.
-    fn convert_html_text(&self, id: MessageId, fp: u64, text: Option<String>, html: String, snippet: String, cx: &mut Context<Self>) {
-        if self.plain_text_converting.borrow().get(&id) == Some(&fp) {
+    fn convert_html_text(&self, id: &MessageId, fp: u64, text: Option<&str>, html: &str, snippet: &str, cx: &mut Context<Self>) {
+        // Checked before anything is copied: the body may be megabytes.
+        if self.plain_text_converting.borrow().get(id) == Some(&fp) {
             return;
         }
         self.plain_text_converting.borrow_mut().insert(id.clone(), fp);
+        let (id, text, html, snippet) = (id.clone(), text.map(str::to_owned), html.to_owned(), snippet.to_owned());
         cx.spawn(async move |this, cx| {
             let view = cx
                 .background_spawn(async move {
