@@ -240,6 +240,9 @@ impl MailWindow {
         let shortcuts_changed = self.prefs.shortcuts != prefs.shortcuts;
         self.prefs = prefs;
         self.account_prefs = account_prefs;
+        if self.prefs.prefer_plain_text {
+            self.prerender = None;
+        }
         if fonts_changed && crate::theme::current_fonts(cx) != self.prefs.fonts {
             crate::theme::apply_fonts(&self.prefs.fonts, cx);
         }
