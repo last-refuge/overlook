@@ -20,19 +20,21 @@ every layout; the message header shows the percentage. Hit-testing stays in
 viewport coordinates under root zoom, but `body.scrollHeight` stays unzoomed and
 is scaled when measuring height. Overflow sized against the viewport (`width:100%`
 plus padding) grows as the zoom shrinks, so a zoom that leaves the page wider than
-scaling predicts by over half the original overflow is dropped, and any overflow
-left above 65% is clipped. The zoom reported is the one Chromium applied, which an
-email's inline `!important` can override. Below `MIN_ZOOM` (65%) text gets too small, so
-the document stays at 65% and overflows: the native body scrolls sideways (only
-the body, not the header), with a horizontal scrollbar kept at the bottom of the
-visible part of the body rather than the end of the message. The scrollbar shows
-while the pointer is over the body, so a mouse user can find it, and fades out once
-the pointer leaves and scrolling stops. Wide documents are
+scaling predicts by over half the original overflow is dropped and the page stays
+at full size. The zoom reported is the one Chromium applied, which an email's inline
+`!important` can override. Below `MIN_ZOOM` (65%) text gets too small, so the
+document stays at 65%. Whatever still overflows, at any zoom, is never cut off: the
+native body scrolls sideways (only the body, not the header), with a horizontal
+scrollbar kept at the bottom of the visible part of the body rather than the end of
+the message. The scrollbar shows while the pointer is over the body, so a mouse user
+can find it, and fades out once the pointer leaves and scrolling stops. Left and
+Right arrow keys scroll it from the keyboard. Wide documents are
 captured in columns of at most 1024 CSS pixels (or the pane width, if wider),
 keyed by left and top, and only the visible columns are requested, so tile memory
 does not grow with the document's width. The engine never wants more tiles than
-both caches hold (12), visible rows first, or the two would evict and recapture
-each other forever. Chromium hit-tests only inside its own
+both caches hold (12), nearest the middle of the visible rows first so overscan is
+cut before anything on screen, or the two would evict and recapture each other
+forever. Chromium hit-tests only inside its own
 viewport, so input scrolls it to the pointer's document point in both axes first;
 tile captures are in document coordinates whatever its scroll. This is not a
 static screenshot substitute or an external browser window. Cards, rounded links,

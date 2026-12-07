@@ -773,6 +773,13 @@ impl MailWindow {
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         let stroke = &event.keystroke;
                         if stroke.modifiers.control || stroke.modifiers.platform || stroke.modifiers.alt || stroke.modifiers.shift { return; }
+                        if let Some(step) = sideways_step(&stroke.key) {
+                            if this.scroll_bodies_sideways(step, cx) {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }
+                            return;
+                        }
                         let old = this.reader_scroll.offset();
                         let page = this.reader_scroll.bounds().size.height * 0.9;
                         let next = match stroke.key.as_str() {
@@ -780,8 +787,8 @@ impl MailWindow {
                             "pagedown" => old.y - page,
                             "home" => px(0.),
                             "end" => -this.reader_scroll.max_offset().y,
-                            "up" => old.y + px(40.),
-                            "down" => old.y - px(40.),
+                            "up" => old.y + ARROW_STEP,
+                            "down" => old.y - ARROW_STEP,
                             _ => return,
                         };
                         this.cancel_composer_reveal();
@@ -883,6 +890,21 @@ impl MailWindow {
             }))
     }
 
+    pub(crate) fn scroll_bodies_sideways(&self, step: Pixels, cx: &mut Context<Self>) -> bool {
+        let bodies: Vec<_> = self
+            .browser_bodies
+            .borrow()
+            .iter()
+            .filter(|(key, _)| key.starts_with("message-"))
+            .map(|(_, (_, _, body))| body.clone())
+            .collect();
+        let mut moved = false;
+        for body in bodies {
+            moved |= body.update(cx, |body, cx| body.scroll_sideways(step, cx));
+        }
+        moved
+    }
+
     fn render_message_expanded(&self, m: &Message, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *cx.palette();
         let plain_text = self.reading_plain_text();
@@ -979,7 +1001,7 @@ impl MailWindow {
                             h_flex()
                                 .items_center()
                                 .gap(px(4.))
-                                .children(shrunk.map(|(percent, sideways)| {
+                                .children(shrunk.map(|crate::browser_body::Shrunk { percent, sideways }| {
                                     h_flex()
                                         .id(SharedString::from(format!("shrunk-{}", m.id)))
                                         .items_center()
@@ -2358,6 +2380,16 @@ fn format_header_address(addr: &Address) -> String {
             format!("{} <{}>", name.trim(), addr.email)
         }
         _ => addr.email.clone(),
+    }
+}
+
+pub(crate) const ARROW_STEP: Pixels = px(40.);
+
+pub(crate) fn sideways_step(key: &str) -> Option<Pixels> {
+    match key {
+        "left" => Some(-ARROW_STEP),
+        "right" => Some(ARROW_STEP),
+        _ => None,
     }
 }
 
