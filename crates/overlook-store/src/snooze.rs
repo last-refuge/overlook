@@ -148,8 +148,8 @@ pub(crate) fn clear_snoozes_for_messages_tx(
     Ok(removed)
 }
 
-/// Clears active snoozes for conversations in `convs` that no longer carry the Inbox label
-/// on any message (e.g. after moving a snoozed conversation out of Inbox to a folder).
+/// Clears active snoozes for conversations in `convs` that no longer have any message
+/// in Inbox (excluding messages in Trash, Spam, or Archive).
 pub(crate) fn clear_snoozes_without_inbox_tx(
     tx: &Connection,
     account: &AccountId,
@@ -165,6 +165,11 @@ pub(crate) fn clear_snoozes_without_inbox_tx(
         "SELECT 1 FROM messages m
          JOIN message_labels ml ON ml.message_id = m.id
          WHERE m.account_id=?1 AND m.conversation_id=?2 AND ml.label_id=?3
+           AND NOT EXISTS (
+               SELECT 1 FROM message_labels ml2
+               JOIN labels l2 ON l2.id = ml2.label_id
+               WHERE ml2.message_id = m.id AND l2.kind IN ('trash', 'spam', 'archive')
+           )
          LIMIT 1",
     )?;
     let mut del = tx.prepare_cached(
@@ -177,6 +182,41 @@ pub(crate) fn clear_snoozes_without_inbox_tx(
             .optional()?;
         if still_inbox.is_none() {
             removed += del.execute(params![account.0, conv.0])?;
+        }
+    }
+    Ok(removed)
+}
+
+/// Evicts stale snoozes for conversations touched by `messages` when remote sync moved
+/// them out of Inbox or into Archive, Trash, or Spam.
+pub(crate) fn evict_stale_snoozes_for_messages_tx(
+    tx: &Connection,
+    messages: &[Message],
+) -> Result<usize> {
+    if messages.is_empty() || !has_any_snoozes_tx(tx)? {
+        return Ok(0);
+    }
+    let mut by_account: HashMap<AccountId, HashSet<ConversationId>> = HashMap::new();
+    for m in messages {
+        if !m.conversation_id.0.is_empty() {
+            by_account
+                .entry(m.account_id.clone())
+                .or_default()
+                .insert(m.conversation_id.clone());
+        }
+    }
+    let mut removed = 0;
+    for (account_id, convs) in by_account {
+        let snoozed = snoozes_map_tx(tx, &account_id)?;
+        if snoozed.is_empty() {
+            continue;
+        }
+        let active_convs: Vec<ConversationId> = convs
+            .into_iter()
+            .filter(|c| snoozed.contains_key(c))
+            .collect();
+        if !active_convs.is_empty() {
+            removed += clear_snoozes_without_inbox_tx(tx, &account_id, &active_convs)?;
         }
     }
     Ok(removed)

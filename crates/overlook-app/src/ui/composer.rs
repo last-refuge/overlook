@@ -684,6 +684,13 @@ impl MailWindow {
         }
     }
 
+    pub(crate) fn detached_composer_draft_id(&self) -> Option<DraftId> {
+        self.composer_owner
+            .as_ref()
+            .and(self.composer.as_ref())
+            .map(|c| c.draft.id.clone())
+    }
+
     /// Deletes the folder a draft's attachments were copied into: its signature's images, and
     /// any files attached. Only for a draft that is gone.
     pub(super) fn forget_staged_files(&self, draft: &DraftId) {
@@ -693,6 +700,13 @@ impl MailWindow {
     pub(super) fn close_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.composer_owner.is_some() && self.composer.is_some() {
             if self.prepare_composer_window_close(window, cx) { window.remove_window(); }
+            return;
+        }
+        if self
+            .composer
+            .as_ref()
+            .is_some_and(|c| c.attaching || c.pending_saves > 0)
+        {
             return;
         }
         if self.composer.is_some() {
@@ -806,21 +820,8 @@ impl MailWindow {
         let new_dir = self.outgoing_dir.join(new_id.as_str());
         // Move only listed (user-attached) files; signature images belong to the old account's signature.
         draft.attachments.retain(DraftAttachment::is_listed);
-        if !draft.attachments.is_empty() {
-            let _ = std::fs::create_dir_all(&new_dir);
-            for att in &mut draft.attachments {
-                let src = std::path::PathBuf::from(&att.local_path);
-                let file_name = src.file_name().map(|n| n.to_owned()).unwrap_or_else(|| std::ffi::OsString::from(&att.filename));
-                let dst = new_dir.join(file_name);
-                if src != dst {
-                    if std::fs::rename(&src, &dst).is_err() && std::fs::copy(&src, &dst).is_ok() {
-                        let _ = std::fs::remove_file(&src);
-                    }
-                    att.local_path = dst.to_string_lossy().into_owned();
-                }
-            }
-        }
-        if !had_pending {
+        let all_moved = move_staged_attachments(&mut draft.attachments, &new_dir);
+        if !had_pending && all_moved {
             let _ = std::fs::remove_dir_all(&old_dir);
         }
 
@@ -846,13 +847,15 @@ impl MailWindow {
             c.error = None;
             c.recipient_query = None;
         }
-        if let Some(owner) = self.composer_owner.clone() {
+        if self.composer_owner.is_some() {
             self.account = target.clone();
-            owner.parent.update(cx, |main, _| {
-                if let Some(detached) = main.detached_composers.remove(&old_id) {
-                    main.detached_composers.insert(new_id.clone(), detached);
-                }
-            });
+            if let Some(owner) = self.live_window_owner(cx) {
+                owner.parent.update(cx, |main, _| {
+                    if let Some(detached) = main.detached_composers.remove(&old_id) {
+                        main.detached_composers.insert(new_id.clone(), detached);
+                    }
+                });
+            }
         }
         self.reload_drafts(cx);
         if had_saved {
@@ -942,7 +945,9 @@ impl MailWindow {
         let draft_id = c.draft.id.clone();
         cx.notify();
         let receiver = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) });
-        let outgoing_dir = self.outgoing_dir.join(draft_id.as_str());
+        let root_outgoing = self.outgoing_dir.clone();
+        let outgoing_dir = root_outgoing.join(draft_id.as_str());
+        let store = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = receiver.await else {
                 this.update(cx, |this, cx| {
@@ -951,23 +956,46 @@ impl MailWindow {
                 }).ok();
                 return;
             };
-            let Ok(existing) = this.update(cx, |this, _| this.composer.as_ref().map(|c| c.draft.attachments.iter().map(|a| a.size_bytes).sum::<u64>()).unwrap_or(0)) else { return };
+            let Ok(Some(existing)) = this.update(cx, |this, _| {
+                this.composer
+                    .as_ref()
+                    .filter(|c| c.draft.id == draft_id)
+                    .map(|c| c.draft.attachments.iter().map(|a| a.size_bytes).sum::<u64>())
+            }) else {
+                return;
+            };
             // Reading, scanning and copying stay off the UI thread.
             let (added, refused) = cx.background_spawn(async move { prepare_attachments(paths, &outgoing_dir, existing) }).await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let added_fallback = added.clone();
+            let updated = this.update_in(cx, |this, window, cx| {
                 if let Some(first) = refused.first() {
                     let more = if refused.len() > 1 { format!(" ({} files not attached.)", refused.len()) } else { String::new() };
                     crate::ui::toast(window, cx, crate::notify::Level::Warning, format!("{first}{more}"));
                 }
-                if let Some(c) = this.composer.as_mut() {
-                    if c.draft.id == draft_id {
+                match this.composer.as_mut().filter(|c| c.draft.id == draft_id) {
+                    Some(c) => {
                         c.attaching = false;
                         c.draft.attachments.extend(added);
                         c.dirty = true;
                         this.save_composer(window, cx);
                     }
+                    None => {
+                        if reconcile_detached_staged_attachments(
+                            &this.store,
+                            &this.outgoing_dir,
+                            &draft_id,
+                            added,
+                            this.unwanted_drafts.contains(&draft_id),
+                        ) {
+                            this.reload_drafts(cx);
+                        }
+                    }
                 }
+                cx.notify();
             });
+            if updated.is_err() {
+                reconcile_detached_staged_attachments(&store, &root_outgoing, &draft_id, added_fallback, false);
+            }
         })
         .detach();
     }
@@ -1798,9 +1826,90 @@ fn read_receipt_toggle_label(requested: bool) -> &'static str {
     }
 }
 
+fn move_staged_attachments(attachments: &mut [DraftAttachment], new_dir: &std::path::Path) -> bool {
+    if attachments.is_empty() {
+        return true;
+    }
+    if std::fs::create_dir_all(new_dir).is_err() {
+        return false;
+    }
+    let mut all_moved = true;
+    for att in attachments {
+        let src = std::path::PathBuf::from(&att.local_path);
+        let file_name = src
+            .file_name()
+            .map(|n| n.to_owned())
+            .unwrap_or_else(|| std::ffi::OsString::from(&att.filename));
+        let dst = new_dir.join(file_name);
+        if src != dst {
+            let moved = std::fs::rename(&src, &dst).is_ok()
+                || (std::fs::copy(&src, &dst).is_ok() && {
+                    let _ = std::fs::remove_file(&src);
+                    true
+                });
+            if moved {
+                att.local_path = dst.to_string_lossy().into_owned();
+            } else {
+                all_moved = false;
+            }
+        }
+    }
+    all_moved
+}
+
+fn remove_staged_attachment_files(added: &[DraftAttachment]) {
+    for att in added {
+        let path = std::path::Path::new(&att.local_path);
+        let _ = std::fs::remove_file(path);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
+fn reconcile_detached_staged_attachments(
+    store: &overlook_store::Store,
+    outgoing_dir: &std::path::Path,
+    draft_id: &DraftId,
+    added: Vec<DraftAttachment>,
+    unwanted: bool,
+) -> bool {
+    if unwanted {
+        remove_staged_attachment_files(&added);
+        let _ = std::fs::remove_dir_all(outgoing_dir.join(draft_id.as_str()));
+        return false;
+    }
+    match store.draft(draft_id) {
+        Ok(Some(mut draft)) if draft.state == DraftState::Editing => {
+            if added.is_empty() {
+                return false;
+            }
+            let backup = added.clone();
+            draft.attachments.extend(added);
+            if store.save_draft(&draft).is_ok() {
+                true
+            } else {
+                remove_staged_attachment_files(&backup);
+                false
+            }
+        }
+        Ok(Some(_)) => {
+            remove_staged_attachment_files(&added);
+            false
+        }
+        _ => {
+            remove_staged_attachment_files(&added);
+            let _ = std::fs::remove_dir_all(outgoing_dir.join(draft_id.as_str()));
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod attachment_tests {
-    use super::{prepare_attachments, stage_attachment};
+    use super::{move_staged_attachments, prepare_attachments, reconcile_detached_staged_attachments, stage_attachment};
+    use overlook_core::{AccountId, Draft, DraftAttachment, DraftId, DraftState};
+    use overlook_store::Store;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -1855,5 +1964,87 @@ mod attachment_tests {
         assert_eq!(super::read_receipt_toggle_label(true), "Read receipt requested");
         let loaded = crate::assets::Assets.load("icons/receipt-text.svg").unwrap();
         assert!(loaded.is_some(), "Lucide receipt-text.svg icon should be bundled");
+    }
+
+    #[test]
+    fn move_staged_attachments_preserves_original_when_rename_and_copy_fail() {
+        let root = tempfile::tempdir().unwrap();
+        let old_dir = root.path().join("old-draft");
+        let new_dir = root.path().join("new-draft");
+        std::fs::create_dir_all(&old_dir).unwrap();
+
+        let ok_src = old_dir.join("good.txt");
+        std::fs::write(&ok_src, b"hello").unwrap();
+        let missing_src = old_dir.join("missing.txt");
+
+        let mut attachments = vec![
+            DraftAttachment {
+                id: overlook_core::AttachmentId::generate(),
+                filename: "good.txt".into(),
+                mime_type: "text/plain".into(),
+                size_bytes: 5,
+                local_path: ok_src.to_string_lossy().into_owned(),
+                content_id: None,
+            },
+            DraftAttachment {
+                id: overlook_core::AttachmentId::generate(),
+                filename: "missing.txt".into(),
+                mime_type: "text/plain".into(),
+                size_bytes: 5,
+                local_path: missing_src.to_string_lossy().into_owned(),
+                content_id: None,
+            },
+        ];
+
+        let all_moved = move_staged_attachments(&mut attachments, &new_dir);
+        assert!(!all_moved);
+        assert_eq!(attachments[0].local_path, new_dir.join("good.txt").to_string_lossy());
+        assert_eq!(attachments[1].local_path, missing_src.to_string_lossy());
+        assert!(old_dir.exists(), "old_dir must not be deleted on partial move failure");
+    }
+
+    #[test]
+    fn reconcile_detached_staged_attachments_cleans_up_discarded_or_unwanted_drafts() {
+        let root = tempfile::tempdir().unwrap();
+        let outgoing = root.path().join("outgoing");
+        let store = Store::open_in_memory().unwrap();
+
+        // Discarded / missing draft: cleans up newly staged files and draft directory.
+        let discarded_id = DraftId::generate();
+        let discarded_dir = outgoing.join(discarded_id.as_str());
+        let att = stage_attachment("notes.txt", b"hello", &discarded_dir, 0, None, false).unwrap();
+        assert!(std::path::Path::new(&att.local_path).exists());
+        assert!(!reconcile_detached_staged_attachments(&store, &outgoing, &discarded_id, vec![att.clone()], false));
+        assert!(!std::path::Path::new(&att.local_path).exists());
+        assert!(!discarded_dir.exists());
+
+        // Saved editing draft: attaches staged files to the persisted draft.
+        let acct = AccountId::from("acct");
+        store
+            .upsert_account(&overlook_core::Account {
+                id: acct.clone(),
+                display_name: "Test".into(),
+                email: "test@example.com".into(),
+                provider: overlook_core::ProviderKind::Local,
+                created_at: 1,
+            })
+            .unwrap();
+        let mut draft = Draft::new(acct, overlook_core::DraftKind::New, 1_000);
+        draft.subject = "Saved".into();
+        store.save_draft(&draft).unwrap();
+        let saved_dir = outgoing.join(draft.id.as_str());
+        let att2 = stage_attachment("notes.txt", b"hello", &saved_dir, 0, None, false).unwrap();
+        assert!(reconcile_detached_staged_attachments(&store, &outgoing, &draft.id, vec![att2.clone()], false));
+        let loaded = store.draft(&draft.id).unwrap().unwrap();
+        assert_eq!(loaded.attachments.len(), 1);
+        assert_eq!(loaded.attachments[0].id, att2.id);
+
+        // Already-queued draft: removes only newly staged files without wiping the draft's dir.
+        draft.state = DraftState::Queued;
+        store.save_draft(&draft).unwrap();
+        let extra = stage_attachment("extra.txt", b"extra", &saved_dir, 0, None, false).unwrap();
+        assert!(!reconcile_detached_staged_attachments(&store, &outgoing, &draft.id, vec![extra.clone()], false));
+        assert!(!std::path::Path::new(&extra.local_path).exists());
+        assert!(std::path::Path::new(&att2.local_path).exists());
     }
 }

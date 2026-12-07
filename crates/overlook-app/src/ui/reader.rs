@@ -1908,6 +1908,38 @@ fn format_sent_receipt_row(entry: &ConfirmedReadReceipt, zone: &overlook_core::t
     format!("{detail} Received {when}.")
 }
 
+fn safe_inline_image_mime(mime_type: &str) -> Option<&'static str> {
+    let base = mime_type.split(';').next().unwrap_or("").trim();
+    if base.eq_ignore_ascii_case("image/png") {
+        Some("image/png")
+    } else if base.eq_ignore_ascii_case("image/jpeg") {
+        Some("image/jpeg")
+    } else if base.eq_ignore_ascii_case("image/gif") {
+        Some("image/gif")
+    } else if base.eq_ignore_ascii_case("image/webp") {
+        Some("image/webp")
+    } else if base.eq_ignore_ascii_case("image/bmp") {
+        Some("image/bmp")
+    } else if base.eq_ignore_ascii_case("image/avif") {
+        Some("image/avif")
+    } else {
+        None
+    }
+}
+
+fn is_safe_inline_data_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("data:") else {
+        return false;
+    };
+    let Some((mime, payload)) = rest.split_once(";base64,") else {
+        return false;
+    };
+    safe_inline_image_mime(mime).is_some()
+        && payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
 /// Replaces `cid:` image references with already-encoded `data:` URLs.
 fn apply_inline_image_urls(html: String, pairs: &[(String, String)]) -> String {
     if !html.contains("cid:") {
@@ -1915,6 +1947,9 @@ fn apply_inline_image_urls(html: String, pairs: &[(String, String)]) -> String {
     }
     let mut out = html;
     for (cid, url) in pairs {
+        if !is_safe_inline_data_url(url) {
+            continue;
+        }
         let needle = format!("src=\"cid:{cid}\"");
         if !out.contains(&needle) {
             continue;
@@ -1934,6 +1969,7 @@ fn apply_inline_image_urls(html: String, pairs: &[(String, String)]) -> String {
 fn encode_inline_image_file(path: &std::path::Path, mime_type: &str) -> Option<String> {
     use std::io::Read;
     const MAX_INLINE_BYTES: usize = 3 * 1024 * 1024;
+    let mime = safe_inline_image_mime(mime_type)?;
     let file = std::fs::File::open(path).ok()?;
     if file.metadata().ok()?.len() > MAX_INLINE_BYTES as u64 {
         return None;
@@ -1943,7 +1979,6 @@ fn encode_inline_image_file(path: &std::path::Path, mime_type: &str) -> Option<S
     if bytes.len() > MAX_INLINE_BYTES {
         return None;
     }
-    let mime = mime_type.split(';').next().unwrap_or("image/png").trim();
     Some(format!("data:{mime};base64,{}", base64_encode(&bytes)))
 }
 
@@ -2472,5 +2507,63 @@ mod tests {
         let compact_acct = super::MessageHeaderDetails::from_message(&same_rt, &owner, 1, &overlook_core::tz::TimeZone::UTC);
         assert_eq!(compact_acct.reply_to, None);
         assert_eq!(compact_acct.account, None);
+    }
+
+    #[test]
+    fn encode_inline_image_file_allows_only_safe_raster_mimes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pixel.bin");
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        for (input, expected) in [
+            ("image/png", "data:image/png;base64,"),
+            ("IMAGE/JPEG; charset=utf-8", "data:image/jpeg;base64,"),
+            (" image/gif ; name=\"a.gif\"", "data:image/gif;base64,"),
+            ("Image/WebP", "data:image/webp;base64,"),
+            ("image/bmp", "data:image/bmp;base64,"),
+            ("image/avif", "data:image/avif;base64,"),
+        ] {
+            let encoded = super::encode_inline_image_file(&path, input)
+                .unwrap_or_else(|| panic!("expected {input} to be allowed"));
+            assert!(encoded.starts_with(expected), "{input} -> {encoded}");
+        }
+
+        for rejected in [
+            "image/svg+xml",
+            "image/svg+xml; charset=utf-8",
+            "text/html",
+            "application/javascript",
+            "",
+            "   ;charset=utf-8",
+            "image/png\" onload=\"alert(1)",
+            "image/png<script>alert(1)</script>",
+            "image/png\nX-Injected: 1",
+        ] {
+            assert_eq!(
+                super::encode_inline_image_file(&path, rejected),
+                None,
+                "expected {rejected:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_inline_image_urls_replaces_safe_urls_and_skips_unsafe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logo.png");
+        std::fs::write(&path, b"PNGDATA").unwrap();
+        let encoded = super::encode_inline_image_file(&path, "IMAGE/PNG; name=logo.png").unwrap();
+
+        let html = r#"<img src="cid:safe@img"><img src="cid:bad@img">"#.to_owned();
+        let pairs = vec![
+            ("safe@img".to_owned(), encoded.clone()),
+            ("bad@img".to_owned(), "data:image/svg+xml;base64,PHN2Zz4=".to_owned()),
+            ("bad@img".to_owned(), r#"data:image/png;base64,AAA" onerror="alert(1)"#.to_owned()),
+        ];
+        let out = super::apply_inline_image_urls(html, &pairs);
+        assert_eq!(
+            out,
+            format!(r#"<img src="{encoded}"><img src="cid:bad@img">"#)
+        );
     }
 }
