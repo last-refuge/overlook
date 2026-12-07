@@ -1,4 +1,5 @@
 use super::layout::{wanted_tiles, MIN_ZOOM};
+use super::resources::{fetch_resource, public_ip, PublicResolver, ResourceWorkers, MAX_PENDING_RESOURCES};
 use super::*;
 
 #[test]

@@ -1,6 +1,6 @@
 //! Tiled Chromium document. The native reader scrolls this full-height surface;
 //! Chromium only supplies visible tiles and handles live DOM input.
-use crate::browser_engine::{BrowserEvent, BrowserHandle, TileKey, MAX_DOCUMENT_HEIGHT, MAX_DOCUMENT_WIDTH};
+use crate::browser_engine::{BrowserEvent, BrowserHandle, TileKey, MAX_DOCUMENT_HEIGHT, MAX_DOCUMENT_WIDTH, MAX_VIEW_WIDTH, MIN_ZOOM, TILE_HEIGHT};
 use gpui_kit::base::AutoScroll;
 use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
@@ -154,7 +154,7 @@ pub fn prerender(document: String, allow_remote: bool, dark_paper: Option<u32>, 
                         zoom = z;
                         document_width = w;
                     }
-                    BrowserEvent::Tile { png, view_width, left, width, height, top, revision: r } if view_width == size.0 && height > 0 && height <= OVERSCAN => {
+                    BrowserEvent::Tile { png, view_width, left, width, height, top, revision: r } if view_width == size.0 && height > 0 && height <= TILE_HEIGHT => {
                         // A newer layout replaces older tiles.
                         if revision.is_some_and(|old| r > old) {
                             encoded.clear();
@@ -311,9 +311,16 @@ struct PendingContextMenu {
 pub struct FitChanged;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overflow {
+    Fits,
+    Scrolls,
+    ScrollsAtSmallest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shrunk {
     pub percent: u32,
-    pub sideways: bool,
+    pub overflow: Overflow,
 }
 
 impl EventEmitter<FitChanged> for BrowserBody {}
@@ -472,11 +479,17 @@ impl BrowserBody {
     pub fn layout_is_ready(&self) -> bool { self.layout_ready || self.error.is_some() }
 
     pub fn fit(&self) -> Option<Shrunk> {
-        (self.zoom < 1.0).then(|| Shrunk { percent: (self.zoom * 100.0).round() as u32, sideways: self.scrolls_sideways() })
+        let overflow = match (self.scrolls_sideways(), self.zoom <= MIN_ZOOM) {
+            (false, _) => Overflow::Fits,
+            (true, false) => Overflow::Scrolls,
+            (true, true) => Overflow::ScrollsAtSmallest,
+        };
+        (self.zoom < 1.0).then(|| Shrunk { percent: (self.zoom * 100.0).round() as u32, overflow })
     }
 
     pub fn scroll_sideways(&mut self, step: Pixels, cx: &mut Context<Self>) -> bool {
-        if !self.scrolls_sideways() {
+        let on_screen = self.scroll_viewport().is_none_or(|viewport| viewport.intersects(&self.effective_bounds()));
+        if !self.scrolls_sideways() || !on_screen {
             return false;
         }
         let old = self.h_scroll.offset();
@@ -614,7 +627,7 @@ impl BrowserBody {
         // Wait for real layout rather than starting a throwaway 160px render.
         if self.pane_width.get() <= px(0.) { return; }
         let width = (f32::from(self.pane_width.get()).round() as u32).max(MIN_WIDTH);
-        let size = (width.min(2048), self.scale.get());
+        let size = (width.min(MAX_VIEW_WIDTH), self.scale.get());
         if self.native_scroll.is_some() {
             READER_SIZE.with(|s| s.set(Some(size)));
         }
@@ -647,10 +660,11 @@ impl BrowserBody {
             self.browser.resize(size.0, VIEWPORT_HEIGHT, size.1);
             cx.notify();
         }
-        if self.tiles.columns != self.columns.get() {
+        let columns_moved = self.tiles.columns != self.columns.get();
+        if columns_moved {
             self.tiles.columns(self.columns.get());
         }
-        if self.tiles.visible != self.visible.get() {
+        if columns_moved || self.tiles.visible != self.visible.get() {
             self.tiles.visible(self.visible.get());
         }
         for event in events {
@@ -703,7 +717,7 @@ impl BrowserBody {
                     if self.error.is_some()
                         || view_width != self.last_resize.map_or(view_width, |size| size.0)
                         || height == 0
-                        || height > OVERSCAN
+                        || height > TILE_HEIGHT
                         || top >= MAX_DOCUMENT_HEIGHT
                         || width == 0
                         || left >= MAX_DOCUMENT_WIDTH
@@ -1076,7 +1090,7 @@ impl Render for BrowserBody {
             .map(|d| if sideways {
                 d.w(px(document_width as f32))
             } else {
-                d.w_full().min_w(px(MIN_WIDTH as f32)).max_w(px(2048.))
+                d.w_full().min_w(px(MIN_WIDTH as f32)).max_w(px(MAX_VIEW_WIDTH as f32))
             })
             .h(px(self.height as f32))
             .overflow_hidden()

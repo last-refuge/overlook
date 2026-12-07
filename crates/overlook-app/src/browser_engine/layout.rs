@@ -2,10 +2,10 @@ use super::{Actor, BrowserEvent, Result, TileKey, MAX_DOCUMENT_HEIGHT, MAX_DOCUM
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::json;
 
-pub(super) const MIN_ZOOM: f32 = 0.65;
+pub const MIN_ZOOM: f32 = 0.65;
 const OVERFLOW_SLACK: u32 = 8;
 const TILE_WIDTH: u32 = 1024;
-pub(super) const TILE_HEIGHT: u32 = 512;
+pub const TILE_HEIGHT: u32 = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Fit {
@@ -51,7 +51,7 @@ impl Actor {
         let v = self.cdp.eval(format!(r#"(()=>{{
             let s=globalThis.overlookFitStyle;
             if(!s?.isConnected){{s=document.createElement('style');document.head.append(s);globalThis.overlookFitStyle=s;}}
-            s.textContent='';
+            if(s.textContent)s.textContent='';
             const h=document.documentElement, natural=h.scrollWidth, view=h.clientWidth;
             if(natural<=view+{OVERFLOW_SLACK})return [1, view];
             const z=Math.floor(Math.max(view/natural,{MIN_ZOOM})*1000)/1000;
@@ -126,7 +126,9 @@ impl Actor {
         // Chromium hangs when a clip rounds below one physical pixel (e.g.
         // a 1-CSS-pixel tail at DPR 0.5). Pad the raster, not document geometry;
         // the native document surface clips the tiny padded remainder.
-        let height = height.max((1.0 / self.scale).ceil() as u32);
+        let floor = (1.0 / self.scale).ceil() as u32;
+        let height = height.max(floor);
+        let width = width.max(floor);
         let result = self.cdp.call("Page.captureScreenshot", json!({
             "format":"png", "optimizeForSpeed":true, "fromSurface":true,
             "captureBeyondViewport":true,
