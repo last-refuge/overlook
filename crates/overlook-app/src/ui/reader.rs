@@ -253,6 +253,9 @@ impl MailWindow {
                 if let Some(scroll) = native_scroll { body.attach_native_scroll(scroll); }
                 body
             });
+            if reading {
+                cx.subscribe(&view, |_, _, _: &crate::browser_body::FitChanged, cx| cx.notify()).detach();
+            }
             cache.insert(key, (doc_key, count, view.clone()));
             return (email_paper(view, appearance, cx).into_any_element(), count);
         }
@@ -883,7 +886,8 @@ impl MailWindow {
     fn render_message_expanded(&self, m: &Message, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *cx.palette();
         let plain_text = self.reading_plain_text();
-        let rich_body = self.live_browser_messages.borrow().contains(&format!("message-{}", m.id));
+        let body_key = format!("message-{}", m.id);
+        let rich_body = self.live_browser_messages.borrow().contains(&body_key);
         let attachments: Vec<&Attachment> = m.attachments.iter().filter(|a| !rich_body || !embedded_in_body(a, &m.body)).collect();
         let who = if m.is_outgoing { Address::named("You", &self.account_email(&m.account_id)) } else { m.from.clone() };
         let owner = self.owner();
@@ -893,7 +897,7 @@ impl MailWindow {
         } else {
             let content_rev = self.thread_revision.wrapping_mul(31) ^ self.thread_history_revision;
             self.browser_message_body(
-                format!("message-{}", m.id),
+                body_key.clone(),
                 content_rev,
                 || self.thread_history.get(&m.id).cloned().unwrap_or_else(|| Self::message_source(m)),
                 Some(m),
@@ -901,6 +905,11 @@ impl MailWindow {
                 cx,
             )
         };
+        let shrunk = self
+            .browser_bodies
+            .borrow()
+            .get(&body_key)
+            .and_then(|(_, _, body)| body.read(cx).fit());
         let sender_email = if m.is_outgoing { self.account_email(&m.account_id) } else { m.from.email.clone() };
         let mid = m.id.clone();
         let is_latest = self.active_summary().is_some_and(|s| s.latest_message_id == m.id);
@@ -970,6 +979,25 @@ impl MailWindow {
                             h_flex()
                                 .items_center()
                                 .gap(px(4.))
+                                .children(shrunk.map(|(percent, sideways)| {
+                                    h_flex()
+                                        .id(SharedString::from(format!("shrunk-{}", m.id)))
+                                        .items_center()
+                                        .gap(px(3.))
+                                        .mr(px(6.))
+                                        .text_size(crate::ui::ui_px(12.))
+                                        .text_color(p.muted)
+                                        .child(icon("shrink").size(px(12.)).text_color(p.muted))
+                                        .child(format!("{percent}%"))
+                                        .tooltip(move |window, cx| {
+                                            let tip = if sideways {
+                                                format!("Shrunk to {percent}%, the smallest size. Scroll sideways to see the rest")
+                                            } else {
+                                                format!("Shrunk to {percent}% to fit the reading pane")
+                                            };
+                                            gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
+                                        })
+                                }))
                                 .child(div().text_size(crate::ui::ui_px(12.)).text_color(p.muted).child(format!("{} · {}", overlook_core::tz::zoned(m.date).strftime("%b %-d, %Y"), overlook_core::tz::format_clock(m.date))))
                                 .child(
                                     Button::new(SharedString::from(format!("hdr-toggle-{}", m.id)))

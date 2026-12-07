@@ -1,7 +1,9 @@
 //! Tiled Chromium document. The native reader scrolls this full-height surface;
 //! Chromium only supplies visible tiles and handles live DOM input.
-use crate::browser_engine::{BrowserEvent, BrowserHandle};
+use crate::browser_engine::{BrowserEvent, BrowserHandle, TileKey, MAX_DOCUMENT_HEIGHT, MAX_DOCUMENT_WIDTH, TILE_LIMIT};
 use gpui_kit::base::AutoScroll;
+use gpui_kit::base::InteractiveElementExt as _;
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::{prelude::*, *};
 use gpui_kit::component::button::Button;
 use std::{
@@ -39,16 +41,23 @@ impl EventWaker {
 }
 
 const VIEWPORT_HEIGHT: u32 = 900;
-const MAX_DOCUMENT_HEIGHT: u32 = 100_000;
 const MIN_WIDTH: u32 = 160;
 const OVERSCAN: u32 = 512;
-const TILE_LIMIT: usize = 12;
+const BAR_HEIGHT: f32 = 12.;
 
 struct CachedTile<T> {
+    left: u32,
     top: u32,
+    width: u32,
     height: u32,
     used: u64,
     image: T,
+}
+
+impl<T> CachedTile<T> {
+    fn key(&self) -> TileKey {
+        TileKey { left: self.left, top: self.top }
+    }
 }
 
 /// Both encoded and decoded storage are bounded. Invalidation leaves the active
@@ -61,6 +70,7 @@ struct Tiles<T> {
     pending: Vec<EncodedTile>,
     cached: Vec<CachedTile<T>>,
     visible: (u32, u32),
+    columns: (u32, u32),
     clock: u64,
 }
 
@@ -74,6 +84,7 @@ impl<T> Tiles<T> {
             pending: Vec::new(),
             cached: Vec::new(),
             visible: (0, 0),
+            columns: (0, u32::MAX),
             clock: 0,
         }
     }
@@ -127,30 +138,40 @@ impl<T> Tiles<T> {
                     .min(MAX_DOCUMENT_HEIGHT),
             )
         };
-        self.cached
-            .sort_by_key(|tile| (!overlaps(tile.top, tile.height, requested), tile.top));
+        let columns = self.columns;
+        self.cached.sort_by_key(|tile| {
+            (!(overlaps(tile.top, tile.height, requested) && overlaps(tile.left, tile.width, columns)), tile.top, tile.left)
+        });
         for tile in &mut self.cached {
-            if overlaps(tile.top, tile.height, warm) {
+            if overlaps(tile.top, tile.height, warm) && overlaps(tile.left, tile.width, columns) {
                 self.clock += 1;
                 tile.used = self.clock;
             }
         }
     }
 
-    fn offer(&mut self, tile: EncodedTile) -> Option<u32> {
+    fn columns(&mut self, range: (u32, u32)) {
+        self.columns = range;
+    }
+
+    fn shows(&self, left: u32, width: u32, top: u32, height: u32) -> bool {
+        overlaps(top, height, self.visible) && overlaps(left, width, self.columns)
+    }
+
+    fn offer(&mut self, tile: EncodedTile) -> Option<TileKey> {
         if self.awaiting_revision || !self.revision(tile.revision) {
             return None;
         }
         // Coalesce by offset within the current revision, not across offsets.
-        self.pending.retain(|old| old.top != tile.top);
+        self.pending.retain(|old| old.key() != tile.key());
         self.pending.push(tile);
         if self.pending.len() > TILE_LIMIT {
             let victim = self
                 .pending
                 .iter()
-                .position(|tile| !overlaps(tile.top, tile.height, self.visible))
+                .position(|tile| !self.shows(tile.left, tile.width, tile.top, tile.height))
                 .unwrap_or(0);
-            return Some(self.pending.remove(victim).top);
+            return Some(self.pending.remove(victim).key());
         }
         None
     }
@@ -162,25 +183,27 @@ impl<T> Tiles<T> {
         let next = self
             .pending
             .iter()
-            .position(|tile| overlaps(tile.top, tile.height, self.visible))
+            .position(|tile| self.shows(tile.left, tile.width, tile.top, tile.height))
             .unwrap_or(0);
         self.in_flight = true;
         Some((self.generation, self.pending.remove(next)))
     }
 
-    fn finish(&mut self, generation: u64, top: u32, revision: u64) -> bool {
+    fn finish(&mut self, generation: u64, key: TileKey, revision: u64) -> bool {
         self.in_flight = false;
         generation == self.generation
             && self.revision == Some(revision)
             && !self.awaiting_revision
-            && !self.pending.iter().any(|tile| tile.top == top)
+            && !self.pending.iter().any(|tile| tile.key() == key)
     }
 
-    fn insert(&mut self, top: u32, height: u32, image: T) -> Option<u32> {
-        self.cached.retain(|tile| tile.top != top);
+    fn insert(&mut self, key: TileKey, width: u32, height: u32, image: T) -> Option<TileKey> {
+        self.cached.retain(|tile| tile.key() != key);
         self.clock += 1;
         self.cached.push(CachedTile {
-            top,
+            left: key.left,
+            top: key.top,
+            width,
             height,
             used: self.clock,
             image,
@@ -191,10 +214,10 @@ impl<T> Tiles<T> {
                 .cached
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, tile)| (overlaps(tile.top, tile.height, self.visible), tile.used))
+                .min_by_key(|(_, tile)| (self.shows(tile.left, tile.width, tile.top, tile.height), tile.used))
                 .map(|(index, _)| index)
                 .unwrap();
-            return Some(self.cached.remove(victim).top);
+            return Some(self.cached.remove(victim).key());
         }
         None
     }
@@ -206,7 +229,24 @@ impl<T> Tiles<T> {
 struct FinishedRender {
     key: (u64, u32, u64),
     height: u32,
-    tiles: Vec<(u32, u32, Arc<RenderImage>)>,
+    zoom: f32,
+    document_width: u32,
+    tiles: Vec<FinishedTile>,
+}
+
+#[derive(Clone)]
+struct FinishedTile {
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+    image: Arc<RenderImage>,
+}
+
+impl From<&CachedTile<Arc<RenderImage>>> for FinishedTile {
+    fn from(tile: &CachedTile<Arc<RenderImage>>) -> Self {
+        Self { left: tile.left, top: tile.top, width: tile.width, height: tile.height, image: tile.image.clone() }
+    }
 }
 
 /// How many finished renders to keep. Each holds a few decoded tiles of one message.
@@ -276,22 +316,29 @@ pub fn prerender(document: String, allow_remote: bool, dark_paper: Option<u32>, 
     cx.spawn(async move |cx| {
         let _timeout = _timeout;
         let mut height = None;
+        let mut zoom = 1.0;
+        let mut document_width = size.0;
         let mut encoded: Vec<EncodedTile> = Vec::new();
         let mut revision = None;
         loop {
             notified.store(false, Ordering::SeqCst);
             for event in browser.drain_events() {
                 match event {
-                    BrowserEvent::Layout { width, height: h } if width == size.0 => height = Some(h.clamp(1, MAX_DOCUMENT_HEIGHT)),
-                    BrowserEvent::Tile { png, width, height, top, revision: r } if width == size.0 && height > 0 && height <= OVERSCAN => {
+                    BrowserEvent::Layout { width, height: h, zoom: z, document_width: w } if width == size.0 => {
+                        height = Some(h.clamp(1, MAX_DOCUMENT_HEIGHT));
+                        zoom = z;
+                        document_width = w;
+                    }
+                    BrowserEvent::Tile { png, view_width, left, width, height, top, revision: r } if view_width == size.0 && height > 0 && height <= OVERSCAN => {
                         // A newer layout replaces older tiles.
                         if revision.is_some_and(|old| r > old) {
                             encoded.clear();
                         }
                         if revision.is_none_or(|old| r >= old) {
                             revision = Some(r);
-                            encoded.retain(|t| t.top != top);
-                            encoded.push(EncodedTile { bytes: png, width, height, top, revision: r });
+                            let tile = EncodedTile { bytes: png, view_width, left, width, height, top, revision: r };
+                            encoded.retain(|t| t.key() != tile.key());
+                            encoded.push(tile);
                         }
                     }
                     BrowserEvent::Error(_) => return,
@@ -300,7 +347,7 @@ pub fn prerender(document: String, allow_remote: bool, dark_paper: Option<u32>, 
             }
             if let Some(h) = height {
                 let want = h.min(VIEWPORT_HEIGHT);
-                let covered = (0..want).step_by(16).all(|y| encoded.iter().any(|t| t.top <= y && y < t.top + t.height));
+                let covered = (0..want).step_by(16).all(|y| encoded.iter().any(|t| t.left == 0 && t.top <= y && y < t.top + t.height));
                 if covered {
                     break;
                 }
@@ -317,9 +364,17 @@ pub fn prerender(document: String, allow_remote: bool, dark_paper: Option<u32>, 
         let Some(height) = height else { return };
         let decoded = cx
             .background_executor()
-            .spawn(async move { encoded.into_iter().filter_map(|t| decode_frame(&t.bytes).ok().map(|img| (t.top, t.height, img))).collect::<Vec<_>>() })
+            .spawn(async move {
+                encoded
+                    .into_iter()
+                    .filter_map(|t| {
+                        let image = decode_frame(&t.bytes).ok()?;
+                        Some(FinishedTile { left: t.left, top: t.top, width: t.width, height: t.height, image })
+                    })
+                    .collect::<Vec<_>>()
+            })
             .await;
-        let _ = cx.update(|_| remember_render(FinishedRender { key, height, tiles: decoded }));
+        let _ = cx.update(|_| remember_render(FinishedRender { key, height, zoom, document_width, tiles: decoded }));
     })
 }
 
@@ -374,10 +429,18 @@ fn overlaps(top: u32, height: u32, visible: (u32, u32)) -> bool {
 
 struct EncodedTile {
     bytes: Vec<u8>,
+    view_width: u32,
+    left: u32,
     width: u32,
     height: u32,
     top: u32,
     revision: u64,
+}
+
+impl EncodedTile {
+    fn key(&self) -> TileKey {
+        TileKey { left: self.left, top: self.top }
+    }
 }
 
 fn visible_range(bounds: Bounds<Pixels>, mask: Bounds<Pixels>, height: u32) -> (u32, u32) {
@@ -440,6 +503,10 @@ struct PendingContextMenu {
     ready: Option<ContextMenuReady>,
 }
 
+pub struct FitChanged;
+
+impl EventEmitter<FitChanged> for BrowserBody {}
+
 pub struct BrowserBody {
     browser: BrowserHandle,
     waker: EventWaker,
@@ -448,12 +515,20 @@ pub struct BrowserBody {
     focus: FocusHandle,
     bounds: Rc<Cell<Bounds<Pixels>>>,
     bounds_scroll_y: Rc<Cell<Pixels>>,
+    bounds_scroll_x: Rc<Cell<Pixels>>,
+    /// The width the body is laid out at; a wide document's surface can be wider.
+    pane_width: Rc<Cell<Pixels>>,
+    h_scroll: ScrollHandle,
     scale: Rc<Cell<f64>>,
     last_resize: Option<(u32, f64)>,
     tiles: Tiles<Arc<RenderImage>>,
     visible: Rc<Cell<(u32, u32)>>,
+    columns: Rc<Cell<(u32, u32)>>,
     requested: Rc<Cell<Option<(u32, u32)>>>,
+    requested_columns: Rc<Cell<Option<(u32, u32)>>>,
     height: u32,
+    zoom: f32,
+    document_width: u32,
     error: Option<&'static str>,
     has_rendered: bool,
     layout_ready: bool,
@@ -499,11 +574,15 @@ impl BrowserBody {
         let prepared = RetryDocument::new(document, allow_remote, dark_paper);
         let mut tiles = Tiles::new();
         let mut height = 300;
+        let mut zoom = 1.0;
+        let mut document_width = 0;
         let finished = size.and_then(|size| finished_render(render_key(document_hash, size)));
         if let Some(render) = &finished {
             height = render.height;
-            for (top, h, image) in &render.tiles {
-                tiles.insert(*top, *h, image.clone());
+            zoom = render.zoom;
+            document_width = render.document_width;
+            for tile in &render.tiles {
+                tiles.insert(TileKey { left: tile.left, top: tile.top }, tile.width, tile.height, tile.image.clone());
             }
         }
         let browser = BrowserHandle::new_sized(prepared.html.to_string(), allow_remote, dark_paper, size);
@@ -517,13 +596,20 @@ impl BrowserBody {
             focus: cx.focus_handle(),
             bounds: Rc::new(Cell::new(Bounds::default())),
             bounds_scroll_y: Rc::new(Cell::new(px(0.))),
+            bounds_scroll_x: Rc::new(Cell::new(px(0.))),
+            pane_width: Rc::new(Cell::new(px(0.))),
+            h_scroll: ScrollHandle::new(),
             scale: Rc::new(Cell::new(1.0)),
             // Started at `size`: no resize (and no throwaway layout) unless the pane differs.
             last_resize: size,
             tiles,
             visible: Rc::new(Cell::new((0, 0))),
+            columns: Rc::new(Cell::new((0, u32::MAX))),
             requested: Rc::new(Cell::new(None)),
+            requested_columns: Rc::new(Cell::new(None)),
             height,
+            zoom,
+            document_width,
             error: None,
             has_rendered: finished.is_some(),
             layout_ready: finished.is_some(),
@@ -547,10 +633,25 @@ impl BrowserBody {
             remember_render(FinishedRender {
                 key: render_key(self.document_hash, size),
                 height: self.height,
+                zoom: self.zoom,
+                document_width: self.document_width,
                 // The opening screenful is what makes a revisit instant; the rest renders live.
-                tiles: self.tiles.cached.iter().filter(|t| t.top < VIEWPORT_HEIGHT + OVERSCAN).map(|t| (t.top, t.height, t.image.clone())).collect(),
+                tiles: self
+                    .tiles
+                    .cached
+                    .iter()
+                    .filter(|t| t.left == 0 && t.top < VIEWPORT_HEIGHT + OVERSCAN)
+                    .map(FinishedTile::from)
+                    .collect(),
             });
         }
+    }
+
+    /// Makes the next paint send the visible rows and columns again, as a new or
+    /// reset browser knows neither.
+    fn forget_requests(&self) {
+        self.requested.set(None);
+        self.requested_columns.set(None);
     }
 
     pub fn attach_native_scroll(&mut self, scroll: ScrollHandle) {
@@ -559,6 +660,16 @@ impl BrowserBody {
     }
 
     pub fn layout_is_ready(&self) -> bool { self.layout_ready || self.error.is_some() }
+
+    /// The percentage a body wider than the pane was shrunk to, and whether it is
+    /// still wider than the pane at that size.
+    pub fn fit(&self) -> Option<(u32, bool)> {
+        (self.zoom < 1.0).then(|| ((self.zoom * 100.0).round() as u32, self.scrolls_sideways()))
+    }
+
+    fn scrolls_sideways(&self) -> bool {
+        self.last_resize.is_some_and(|size| self.document_width > size.0)
+    }
 
     fn attach_browser_waker(&self) {
         let waker = self.waker.clone();
@@ -584,7 +695,7 @@ impl BrowserBody {
             self.tiles.revision = Some(self.tiles.revision.unwrap_or(1));
             self.tiles.freeze();
             self.tiles.awaiting_revision = true;
-            self.requested.set(None);
+            self.forget_requests();
             self.browser.enable_remote();
             self.waker.wake();
             cx.notify();
@@ -627,7 +738,7 @@ impl BrowserBody {
             self.tiles.freeze();
             self.tiles.revision = None;
             self.tiles.awaiting_revision = false;
-            self.requested.set(None);
+            self.forget_requests();
             self.browser = self.prepared.start(size);
             self.attach_browser_waker();
             self.error = None;
@@ -646,10 +757,12 @@ impl BrowserBody {
     fn retry(&mut self, cx: &mut Context<Self>) {
         let size = self.last_resize.or_else(reader_size);
         self.tiles.reset();
-        self.requested.set(None);
+        self.forget_requests();
         self.browser = self.prepared.start(size);
         self.attach_browser_waker();
         self.height = 300;
+        self.document_width = 0;
+        self.zoom = 1.0;
         self.error = None;
         self.has_rendered = false;
         self.layout_ready = false;
@@ -677,8 +790,8 @@ impl BrowserBody {
         crate::watchdog::mark("message body update");
         if self.error.is_some() { return; }
         // Wait for real layout rather than starting a throwaway 160px render.
-        if self.bounds.get().size.width <= px(0.) { return; }
-        let width = (f32::from(self.bounds.get().size.width).round() as u32).max(MIN_WIDTH);
+        if self.pane_width.get() <= px(0.) { return; }
+        let width = (f32::from(self.pane_width.get()).round() as u32).max(MIN_WIDTH);
         let size = (width.min(2048), self.scale.get());
         if self.native_scroll.is_some() {
             READER_SIZE.with(|s| s.set(Some(size)));
@@ -708,9 +821,12 @@ impl BrowserBody {
             self.last_resize = Some(size);
             self.tiles.freeze();
             self.tiles.awaiting_revision = true;
-            self.requested.set(None);
+            self.forget_requests();
             self.browser.resize(size.0, VIEWPORT_HEIGHT, size.1);
             cx.notify();
+        }
+        if self.tiles.columns != self.columns.get() {
+            self.tiles.columns(self.columns.get());
         }
         if self.tiles.visible != self.visible.get() {
             self.tiles.visible(self.visible.get());
@@ -727,49 +843,62 @@ impl BrowserBody {
                 continue;
             }
             match event {
-                BrowserEvent::Layout { width, height } => {
+                BrowserEvent::Layout { width, height, zoom, document_width } => {
                     if width != size.0 {
                         continue;
                     }
                     let height = height.clamp(1, MAX_DOCUMENT_HEIGHT);
                     self.layout_ready = true;
+                    if self.document_width != document_width || self.zoom != zoom {
+                        self.document_width = document_width;
+                        self.zoom = zoom;
+                        self.forget_requests();
+                        cx.emit(FitChanged);
+                        cx.notify();
+                    }
                     if self.error.is_none() && self.height != height {
                         self.height = height;
-                        self.requested.set(None);
+                        self.forget_requests();
                         cx.notify();
                     }
                 }
                 BrowserEvent::TileInvalidate { revision } => {
                     let generation = self.tiles.generation;
                     if self.tiles.revision(revision) && generation != self.tiles.generation {
-                        self.requested.set(None);
+                        self.forget_requests();
                         cx.notify();
                     }
                 }
                 BrowserEvent::Tile {
                     png,
+                    view_width,
+                    left,
                     width,
                     height,
                     top,
                     revision,
                 } => {
                     if self.error.is_some()
-                        || width != self.last_resize.map_or(width, |size| size.0)
+                        || view_width != self.last_resize.map_or(view_width, |size| size.0)
                         || height == 0
                         || height > OVERSCAN
                         || top >= MAX_DOCUMENT_HEIGHT
+                        || width == 0
+                        || left >= MAX_DOCUMENT_WIDTH
                     {
                         continue;
                     }
                     let generation = self.tiles.generation;
                     if let Some(dropped) = self.tiles.offer(EncodedTile {
                         bytes: png,
+                        view_width,
+                        left,
                         width,
                         height,
                         top,
                         revision,
                     }) {
-                        self.browser.forget_tile(dropped, revision);
+                        self.browser.forget_tile(dropped.left, dropped.top, revision);
                     }
                     if generation != self.tiles.generation {
                         cx.notify();
@@ -840,25 +969,26 @@ impl BrowserBody {
             let result = decode_frame(&encoded.bytes);
             (
                 result,
-                encoded.top,
-                encoded.height,
+                encoded.key(),
                 encoded.width,
+                encoded.height,
+                encoded.view_width,
                 encoded.revision,
             )
         });
         // Neither background work nor delivery retains the view/browser.
         cx.spawn(async move |this, cx| {
-            let (result, top, height, width, revision) = decode.await;
+            let (result, key, width, height, view_width, revision) = decode.await;
             let _ = this.update(cx, |view, cx| {
-                if view.tiles.finish(generation, top, revision)
+                if view.tiles.finish(generation, key, revision)
                     && view.error.is_none()
-                    && view.last_resize.is_some_and(|size| size.0 == width)
+                    && view.last_resize.is_some_and(|size| size.0 == view_width)
                 {
                     match result {
                         Ok(frame) => {
                             view.has_rendered = true;
-                            if let Some(evicted) = view.tiles.insert(top, height, frame) {
-                                view.browser.forget_tile(evicted, revision);
+                            if let Some(evicted) = view.tiles.insert(key, width, height, frame) {
+                                view.browser.forget_tile(evicted.left, evicted.top, revision);
                             }
                             view.remember();
                         }
@@ -875,7 +1005,8 @@ impl BrowserBody {
     }
 
     fn effective_bounds(&self) -> Bounds<Pixels> {
-        let bounds = self.bounds.get();
+        let mut bounds = self.bounds.get();
+        bounds.origin.x += self.h_scroll.offset().x - self.bounds_scroll_x.get();
         match &self.native_scroll {
             Some(scroll) => shifted_bounds(bounds, self.bounds_scroll_y.get(), scroll.offset().y),
             None => bounds,
@@ -1073,11 +1204,17 @@ impl Render for BrowserBody {
         }
         let bounds = self.bounds.clone();
         let bounds_scroll_y = self.bounds_scroll_y.clone();
+        let bounds_scroll_x = self.bounds_scroll_x.clone();
+        let h_scroll = self.h_scroll.clone();
         let prepaint_scroll = self.native_scroll.clone();
         let scale = self.scale.clone();
         let current_scale = f64::from(window.scale_factor());
         let visible = self.visible.clone();
+        let columns = self.columns.clone();
         let requested = self.requested.clone();
+        let requested_columns = self.requested_columns.clone();
+        let sideways = self.scrolls_sideways();
+        let document_width = self.document_width;
         let browser = self.browser.clone();
         let waker = self.waker.clone();
         let height = self.height;
@@ -1102,8 +1239,8 @@ impl Render for BrowserBody {
                     img(tile.image.clone())
                         .absolute()
                         .top(px(tile.top as f32))
-                        .left_0()
-                        .w_full()
+                        .left(px(tile.left as f32))
+                        .w(px(tile.width as f32))
                         .h(px(tile.height as f32))
                 }))
                 .into_any_element()
@@ -1111,9 +1248,11 @@ impl Render for BrowserBody {
         let mut surface = div()
             .id("browser-body")
             .relative()
-            .w_full()
-            .min_w(px(MIN_WIDTH as f32))
-            .max_w(px(2048.))
+            .map(|d| if sideways {
+                d.w(px(document_width as f32))
+            } else {
+                d.w_full().min_w(px(MIN_WIDTH as f32)).max_w(px(2048.))
+            })
             .h(px(self.height as f32))
             .overflow_hidden()
             .flex_shrink_0()
@@ -1147,12 +1286,15 @@ impl Render for BrowserBody {
                         let prev_width = bounds.get().size.width;
                         let prev_scale = scale.get();
                         let prev_visible = visible.get();
+                        let prev_columns = columns.get();
                         bounds.set(actual);
+                        bounds_scroll_x.set(h_scroll.offset().x);
                         if let Some(scroll) = &prepaint_scroll {
                             bounds_scroll_y.set(scroll.offset().y);
                         }
                         scale.set(current_scale);
-                        let range = visible_range(actual, window.content_mask().bounds, height);
+                        let mask = window.content_mask().bounds;
+                        let range = visible_range(actual, mask, height);
                         visible.set(range);
                         let req = request_range(range, height);
                         if live && requested.get() != Some(req) {
@@ -1161,10 +1303,17 @@ impl Render for BrowserBody {
                             // and no browser wheel/root scrolling or UI image decode.
                             browser.visible_range(req.0, req.1);
                         }
+                        let cols = visible_columns(actual, mask);
+                        columns.set(cols);
+                        if live && requested_columns.get() != Some(cols) {
+                            requested_columns.set(Some(cols));
+                            browser.visible_columns(cols.0, cols.1);
+                        }
                         if live
                             && (actual.size.width != prev_width
                                 || current_scale.to_bits() != prev_scale.to_bits()
-                                || range != prev_visible)
+                                || range != prev_visible
+                                || cols != prev_columns)
                         {
                             waker.wake();
                         }
@@ -1268,8 +1417,60 @@ impl Render for BrowserBody {
                 }),
             );
         }
-        div().w_full().flex_shrink_0().children(warning).child(surface)
+        // Kept at the bottom of the visible part of the body, not of the whole message,
+        // so it can be reached without scrolling to the end of a long one.
+        let bar = sideways.then(|| {
+            let body = self.effective_bounds();
+            let viewport_bottom = self.scroll_viewport().map_or(body.bottom(), |v| v.bottom());
+            let bottom = f32::from(viewport_bottom.min(body.top() + px(self.height as f32)) - body.top());
+            let top = (bottom - BAR_HEIGHT).clamp(0., (self.height as f32 - BAR_HEIGHT).max(0.));
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(top))
+                .h(px(BAR_HEIGHT))
+                .child(Scrollbar::horizontal(&self.h_scroll).id("browser-body-hbar").viewport_from_layout())
+        });
+        let pane = canvas(
+            {
+                let pane_width = self.pane_width.clone();
+                let waker = self.waker.clone();
+                move |actual, _, _| {
+                    if pane_width.get() != actual.size.width {
+                        pane_width.set(actual.size.width);
+                        waker.wake();
+                    }
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
+        div().w_full().flex_shrink_0().children(warning).child(
+            div()
+                .relative()
+                .w_full()
+                .child(
+                    div()
+                        .id("browser-body-hscroll")
+                        .w_full()
+                        .overflow_x_scroll()
+                        .lock_scroll_axis()
+                        .track_scroll(&self.h_scroll)
+                        .child(surface),
+                )
+                .child(pane)
+                .children(bar),
+        )
     }
+}
+
+fn visible_columns(bounds: Bounds<Pixels>, mask: Bounds<Pixels>) -> (u32, u32) {
+    let width = f32::from(bounds.size.width).max(0.);
+    let left = f32::from(mask.left() - bounds.left()).clamp(0., width);
+    let right = f32::from(mask.right() - bounds.left()).clamp(0., width);
+    (left.floor() as u32, right.ceil() as u32)
 }
 
 /// A mail surface is read-only. Keep application shortcuts such as Ctrl+R
@@ -1399,7 +1600,7 @@ fn browser_key(key: &str) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{allowed_url, browser_handles_key, browser_key, document_hash, local_position};
+    use super::{allowed_url, browser_handles_key, browser_key, document_hash, local_position, TileKey};
     use gpui_kit::{point, px, size, Bounds, Keystroke};
 
     fn tiny_frame() -> std::sync::Arc<gpui_kit::RenderImage> {
@@ -1413,7 +1614,14 @@ mod tests {
         let size = (760, 1.25);
         assert!(!super::is_rendered("<p>a</p>", false, None, size));
         let key = super::render_key(document_hash("<p>a</p>", false, None), size);
-        super::remember_render(super::FinishedRender { key, height: 640, tiles: vec![(0, 512, tiny_frame())] });
+        super::remember_render(super::FinishedRender { key, height: 640, zoom: 1.0, document_width: 760, tiles: vec![super::FinishedTile {
+                left: 0,
+                top: 0,
+                width: 760,
+                height: 512,
+                image: tiny_frame(),
+            }],
+        });
         assert!(super::is_rendered("<p>a</p>", false, None, size));
         // Another width, theme or consent is another render.
         assert!(!super::is_rendered("<p>a</p>", false, None, (900, 1.25)));
@@ -1425,7 +1633,7 @@ mod tests {
         for i in 0..super::FINISHED_LIMIT {
             let doc = format!("<p>{i}</p>");
             let key = super::render_key(document_hash(&doc, false, None), size);
-            super::remember_render(super::FinishedRender { key, height: 1, tiles: Vec::new() });
+            super::remember_render(super::FinishedRender { key, height: 1, zoom: 1.0, document_width: 760, tiles: Vec::new() });
         }
         assert!(!super::is_rendered("<p>a</p>", false, None, size), "oldest render is evicted");
     }
@@ -1433,6 +1641,8 @@ mod tests {
     fn tile(top: u32, revision: u64, value: u8) -> super::EncodedTile {
         super::EncodedTile {
             bytes: vec![value],
+            view_width: 400,
+            left: 0,
             width: 400,
             height: 512,
             top,
@@ -1460,7 +1670,7 @@ mod tests {
     fn drain_frontend_tiles(
         handle: &super::BrowserHandle,
         tiles: &mut super::Tiles<Vec<u8>>,
-    ) -> (usize, Vec<(u32, u64)>) {
+    ) -> (usize, Vec<(TileKey, u64)>) {
         let mut count = 0;
         let mut evicted = Vec::new();
         for event in handle.drain_events() {
@@ -1469,18 +1679,18 @@ mod tests {
                 super::BrowserEvent::TileInvalidate { revision } => {
                     tiles.revision(revision);
                 }
-                super::BrowserEvent::Tile { png, width, height, top, revision } => {
+                super::BrowserEvent::Tile { png, view_width, left, width, height, top, revision } => {
                     count += 1;
                     assert!(!png.is_empty());
-                    if let Some(top) = tiles.offer(super::EncodedTile {
-                        bytes: png, width, height, top, revision,
+                    if let Some(key) = tiles.offer(super::EncodedTile {
+                        bytes: png, view_width, left, width, height, top, revision,
                     }) {
-                        evicted.push((top, revision));
+                        evicted.push((key, revision));
                     }
                     while let Some((generation, tile)) = tiles.start() {
-                        assert!(tiles.finish(generation, tile.top, tile.revision));
-                        if let Some(top) = tiles.insert(tile.top, tile.height, tile.bytes) {
-                            evicted.push((top, tile.revision));
+                        assert!(tiles.finish(generation, tile.key(), tile.revision));
+                        if let Some(key) = tiles.insert(tile.key(), tile.width, tile.height, tile.bytes) {
+                            evicted.push((key, tile.revision));
                         }
                     }
                 }
@@ -1497,10 +1707,20 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while tiles.cached.len() < super::TILE_LIMIT {
             let (_, evicted) = drain_frontend_tiles(handle, tiles);
-            for (top, revision) in evicted {
-                handle.forget_tile(top, revision);
+            for (key, revision) in evicted {
+                handle.forget_tile(key.left, key.top, revision);
             }
             assert!(std::time::Instant::now() < deadline, "initial twelve tiles timed out");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Chromium's post-load lifecycle events re-lay out the page and clear the
+        // backend's cache; the tests below need a backend that keeps its tiles.
+        let settled = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while std::time::Instant::now() < settled || !tiles.pending.is_empty() {
+            let (_, evicted) = drain_frontend_tiles(handle, tiles);
+            for (key, revision) in evicted {
+                handle.forget_tile(key.left, key.top, revision);
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let mut offsets = tiles.cached.iter().map(|tile| tile.top).collect::<Vec<_>>();
@@ -1525,7 +1745,8 @@ mod tests {
             let (_, evicted) = drain_frontend_tiles(&handle, &mut tiles);
             if !evicted.is_empty() {
                 assert_eq!(evicted.len(), 1);
-                break evicted[0];
+                let (key, revision) = evicted[0];
+                break (key.top, revision);
             }
             assert!(std::time::Instant::now() < deadline, "thirteenth tile timed out");
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1543,7 +1764,7 @@ mod tests {
             assert!(evicted.is_empty());
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        handle.forget_tile(victim, revision);
+        handle.forget_tile(0, victim, revision);
         // The range is unchanged: ForgetTile itself must reschedule the missing demand.
         handle.visible_range(victim, victim + 1);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -1551,8 +1772,8 @@ mod tests {
         while !tiles.cached.iter().any(|tile| tile.top == victim) {
             let (count, evicted) = drain_frontend_tiles(&handle, &mut tiles);
             captures += count;
-            for (top, revision) in evicted {
-                handle.forget_tile(top, revision);
+            for (key, revision) in evicted {
+                handle.forget_tile(key.left, key.top, revision);
             }
             assert!(std::time::Instant::now() < deadline, "acknowledged offset not redelivered within 2s");
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1616,13 +1837,13 @@ mod tests {
         let mut tiles = super::Tiles::new();
         tiles.offer(tile(0, 1, 0));
         let (generation, active) = tiles.start().unwrap();
-        tiles.insert(512, 512, 42);
+        tiles.insert(TileKey { left: 0, top: 512 }, 400, 512, 42);
         let mut height = 4096;
         super::freeze_failure(&mut tiles, &mut height);
         assert_eq!(height, 4096);
         assert_eq!(tiles.cached.len(), 1);
         assert_eq!(tiles.cached[0].image, 42);
-        assert!(!tiles.finish(generation, active.top, active.revision));
+        assert!(!tiles.finish(generation, TileKey { left: 0, top: active.top }, active.revision));
         assert!(tiles.pending.is_empty());
         assert!(super::failure_message("decodeFailed", true).contains("Content is frozen"));
         let mut empty = super::Tiles::<u32>::new();
@@ -1641,9 +1862,9 @@ mod tests {
                 let (generation, _) = tiles.start().unwrap();
                 tiles.reset();
                 tiles.offer(tile(0, 1, 1));
-                assert!(!tiles.finish(generation, 0, 1));
+                assert!(!tiles.finish(generation, TileKey { left: 0, top: 0 }, 1));
                 let (new_generation, active) = tiles.start().unwrap();
-                assert!(tiles.finish(new_generation, active.top, active.revision));
+                assert!(tiles.finish(new_generation, TileKey { left: 0, top: active.top }, active.revision));
                 assert!(std::sync::Arc::ptr_eq(&html, &prepared.html));
                 assert_eq!(&*prepared.html, "<p>original</p>");
                 assert_eq!(prepared.allow_remote, allow_remote);
@@ -1661,7 +1882,7 @@ mod tests {
         tiles.offer(tile(1024, 1, 3));
         tiles.offer(tile(512, 1, 4));
         assert!(tiles.start().is_none());
-        assert!(tiles.finish(generation, active.top, active.revision));
+        assert!(tiles.finish(generation, TileKey { left: 0, top: active.top }, active.revision));
         assert_eq!(tiles.pending.len(), 2);
         assert_eq!(
             tiles.pending.iter().find(|t| t.top == 512).unwrap().bytes,
@@ -1678,14 +1899,14 @@ mod tests {
         let mut tiles = super::Tiles::<u32>::new();
         tiles.offer(tile(0, 1, 1));
         let (old_generation, _) = tiles.start().unwrap();
-        tiles.insert(0, 512, 1);
+        tiles.insert(TileKey { left: 0, top: 0 }, 400, 512, 1);
         assert!(tiles.revision(2));
         assert_eq!(tiles.cached[0].image, 1, "Do not blank the visible body during layout updates");
-        assert!(!tiles.finish(old_generation, 0, 1));
+        assert!(!tiles.finish(old_generation, TileKey { left: 0, top: 0 }, 1));
         tiles.offer(tile(0, 2, 2));
         let (generation, new_tile) = tiles.start().unwrap();
-        assert!(tiles.finish(generation, new_tile.top, new_tile.revision));
-        tiles.insert(0, 512, 2);
+        assert!(tiles.finish(generation, TileKey { left: 0, top: new_tile.top }, new_tile.revision));
+        tiles.insert(TileKey { left: 0, top: 0 }, 400, 512, 2);
         assert_eq!(tiles.cached.len(), 1);
         assert_eq!(tiles.cached[0].image, 2);
         tiles.offer(tile(0, 1, 3));
@@ -1699,7 +1920,7 @@ mod tests {
         let mut tiles = super::Tiles::<u32>::new();
         tiles.offer(tile(0, 1, 1));
         let (old_generation, _) = tiles.start().unwrap();
-        tiles.insert(0, 512, 1);
+        tiles.insert(TileKey { left: 0, top: 0 }, 400, 512, 1);
         tiles.invalidate(); // resize: wait for a newer backend revision
         tiles.awaiting_revision = true;
         tiles.offer(tile(512, 1, 2));
@@ -1709,10 +1930,10 @@ mod tests {
         assert!(tiles.revision(2));
         tiles.offer(tile(512, 2, 3));
         assert!(tiles.start().is_none());
-        assert!(!tiles.finish(old_generation, 0, 1));
+        assert!(!tiles.finish(old_generation, TileKey { left: 0, top: 0 }, 1));
         let (generation, active) = tiles.start().unwrap();
         assert_ne!(generation, old_generation);
-        assert!(tiles.finish(generation, active.top, active.revision));
+        assert!(tiles.finish(generation, TileKey { left: 0, top: active.top }, active.revision));
         tiles.offer(tile(0, 1, 0));
         assert!(tiles.pending.is_empty());
     }
@@ -1724,10 +1945,10 @@ mod tests {
         let (generation, _) = tiles.start().unwrap();
         tiles.offer(tile(0, 1, 2));
         tiles.offer(tile(512, 1, 3));
-        assert!(!tiles.finish(generation, 0, 1));
+        assert!(!tiles.finish(generation, TileKey { left: 0, top: 0 }, 1));
         let (generation, active) = tiles.start().unwrap();
         tiles.invalidate();
-        assert!(!tiles.finish(generation, active.top, active.revision));
+        assert!(!tiles.finish(generation, TileKey { left: 0, top: active.top }, active.revision));
         assert!(tiles.start().is_none());
     }
 
@@ -1736,14 +1957,14 @@ mod tests {
         let mut tiles = super::Tiles::new();
         tiles.visible((0, 1024));
         for top in 0..100 {
-            tiles.insert(top * 512, 512, top);
+            tiles.insert(TileKey { left: 0, top: top * 512 }, 400, 512, top);
         }
         assert_eq!(tiles.cached.len(), super::TILE_LIMIT);
         assert!(tiles.cached.iter().any(|t| t.top == 0));
         assert!(tiles.cached.iter().any(|t| t.top == 512));
         assert!(!tiles.cached.iter().any(|t| t.top == 1024));
         tiles.visible((99 * 512, 100 * 512));
-        tiles.insert(100 * 512, 512, 100);
+        tiles.insert(TileKey { left: 0, top: 100 * 512 }, 400, 512, 100);
         assert!(!tiles.cached.iter().any(|t| t.top == 0));
         assert!(tiles.cached.iter().any(|t| t.top == 99 * 512));
         tiles.revision(2);
@@ -1751,13 +1972,38 @@ mod tests {
     }
 
     #[test]
+    fn tiles_in_hidden_columns_are_evicted_first() {
+        let mut tiles = super::Tiles::new();
+        tiles.visible((0, 1024));
+        tiles.columns((1100, 1500));
+        for top in 0..6 {
+            tiles.insert(TileKey { left: 0, top: top * 512 }, 1024, 512, top);
+            tiles.insert(TileKey { left: 1024, top: top * 512 }, 476, 512, 100 + top);
+        }
+        tiles.insert(TileKey { left: 0, top: 6 * 512 }, 1024, 512, 6);
+        assert_eq!(tiles.cached.len(), super::TILE_LIMIT);
+        assert!(tiles.cached.iter().any(|t| (t.left, t.top) == (1024, 0)));
+        assert!(tiles.cached.iter().any(|t| (t.left, t.top) == (1024, 512)));
+        assert!(!tiles.cached.iter().any(|t| (t.left, t.top) == (0, 0)), "a visible row in a hidden column goes first");
+    }
+
+    #[test]
+    fn visible_columns_follow_the_clipping_mask() {
+        let surface = Bounds::new(point(px(-300.), px(0.)), size(px(1300.), px(200.)));
+        let pane = Bounds::new(point(px(0.), px(0.)), size(px(470.), px(900.)));
+        assert_eq!(super::visible_columns(surface, pane), (300, 770));
+        let past = Bounds::new(point(px(-1000.), px(0.)), size(px(1300.), px(200.)));
+        assert_eq!(super::visible_columns(past, pane), (1000, 1300));
+    }
+
+    #[test]
     fn cached_overscan_is_refreshed_without_a_redecode() {
         let mut tiles = super::Tiles::new();
         for top in 0..super::TILE_LIMIT as u32 {
-            tiles.insert(top * 512, 512, top);
+            tiles.insert(TileKey { left: 0, top: top * 512 }, 400, 512, top);
         }
         tiles.visible((512, 1024));
-        tiles.insert(12 * 512, 512, 12);
+        tiles.insert(TileKey { left: 0, top: 12 * 512 }, 400, 512, 12);
         assert!(tiles.cached.iter().any(|t| t.top == 0));
         assert!(tiles.cached.iter().any(|t| t.top == 3 * 512));
         assert!(!tiles.cached.iter().any(|t| t.top == 4 * 512));

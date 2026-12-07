@@ -35,6 +35,22 @@ const MAX_HTML: usize = 8 * 1024 * 1024;
 const MAX_PACKET: usize = 32 * 1024 * 1024;
 const MAX_RESOURCE: u64 = 8 * 1024 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const MIN_ZOOM: f32 = 0.65;
+/// Overflow up to this many CSS pixels is clipped rather than shrunk or scrolled.
+const OVERFLOW_SLACK: u32 = 8;
+pub const MAX_DOCUMENT_WIDTH: u32 = 16_384;
+pub const MAX_DOCUMENT_HEIGHT: u32 = 100_000;
+const TILE_WIDTH: u32 = 1024;
+const TILE_HEIGHT: u32 = 512;
+/// Both this actor and the native surface keep this many tiles. More wanted tiles
+/// than that would evict and recapture each other forever.
+pub const TILE_LIMIT: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TileKey {
+    pub left: u32,
+    pub top: u32,
+}
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
 /// Live Chromium processes: up to four open documents, one pre-render and two warm spares
 /// (plus headroom while an old process is being reaped asynchronously).
@@ -197,8 +213,10 @@ fn take_warm(reserve: usize) -> Option<Warm> {
 
 #[derive(Debug)]
 pub enum BrowserEvent {
-    Layout { width: u32, height: u32 },
-    Tile { png: Vec<u8>, width: u32, height: u32, top: u32, revision: u64 },
+    /// `zoom` is below 1 when a document wider than `width` is shrunk to fit it.
+    /// Past `MIN_ZOOM` it stops shrinking and `document_width` exceeds `width`.
+    Layout { width: u32, height: u32, zoom: f32, document_width: u32 },
+    Tile { png: Vec<u8>, view_width: u32, left: u32, width: u32, height: u32, top: u32, revision: u64 },
     TileInvalidate { revision: u64 },
     Reveal { top: u32, bottom: u32 },
     Frame {
@@ -327,7 +345,8 @@ impl Drop for Inner {
 #[derive(Debug)]
 enum Input {
     VisibleRange(u32, u32),
-    ForgetTile(u32, u64),
+    VisibleColumns(u32, u32),
+    ForgetTile(u32, u32, u64),
     Resize(u32, u32, f64),
     EnableRemote,
     Mouse(String, f64, f64, String, u32, u32),
@@ -598,7 +617,7 @@ impl BrowserHandle {
                                 measure_until = Some(now + SETTLE_WINDOW);
                                 next_measure = now + MEASURE_INTERVAL;
                             } else if now >= next_measure {
-                                if actor.measure_height()? != actor.document_height {
+                                if actor.layout_changed()? {
                                     actor.refresh_layout(&emit)?;
                                 }
                                 measure_until = Some(now + SETTLE_WINDOW);
@@ -607,7 +626,7 @@ impl BrowserHandle {
                         } else if let Some(until) = measure_until {
                             if now >= next_measure {
                                 // Measure only during the brief post-load/interaction settling window.
-                                if actor.measure_height()? != actor.document_height {
+                                if actor.layout_changed()? {
                                     actor.refresh_layout(&emit)?;
                                     measure_until = Some(now + SETTLE_WINDOW);
                                 } else if now >= until {
@@ -682,6 +701,9 @@ impl BrowserHandle {
         if matches!(&input, Input::VisibleRange(..)) {
             q.retain(|i| !matches!(i, Input::VisibleRange(..)));
         }
+        if matches!(&input, Input::VisibleColumns(..)) {
+            q.retain(|i| !matches!(i, Input::VisibleColumns(..)));
+        }
         if matches!(&input, Input::ContextMenu { .. }) {
             q.retain(|i| !matches!(i, Input::ContextMenu { .. }));
         }
@@ -737,12 +759,16 @@ impl BrowserHandle {
     }
     /// Latest native visible range in document CSS coordinates.
     /// Frontend eviction acknowledgement keeps the captured-offset cache coherent.
-    pub fn forget_tile(&self, top: u32, revision: u64) {
-        self.send(Input::ForgetTile(top, revision));
+    pub fn forget_tile(&self, left: u32, top: u32, revision: u64) {
+        self.send(Input::ForgetTile(left, top, revision));
     }
 
     pub fn visible_range(&self, top: u32, bottom: u32) {
         self.send(Input::VisibleRange(top, bottom));
+    }
+
+    pub fn visible_columns(&self, left: u32, right: u32) {
+        self.send(Input::VisibleColumns(left, right));
     }
     /// CDP kinds: mousePressed/mouseReleased/mouseMoved. Document CSS coordinates.
     pub fn mouse(&self, kind: &str, x: f64, y: f64, button: &str, buttons: u32, click_count: u32) {
@@ -794,8 +820,8 @@ impl BrowserHandle {
 }
 fn push_event(inner: &Inner, event: BrowserEvent) {
     let mut q = inner.events.lock().unwrap();
-    if let BrowserEvent::Tile { top, revision, .. } = &event {
-        q.retain(|e| !matches!(e, BrowserEvent::Tile { top: t, revision: r, .. } if t == top && r == revision));
+    if let BrowserEvent::Tile { left, top, revision, .. } = &event {
+        q.retain(|e| !matches!(e, BrowserEvent::Tile { left: l, top: t, revision: r, .. } if l == left && t == top && r == revision));
     }
     if let BrowserEvent::TileInvalidate { revision } = &event {
         q.retain(|e| !matches!(e, BrowserEvent::Tile { revision: r, .. } if r != revision)
@@ -1320,10 +1346,13 @@ struct Actor {
     height: u32,
     scale: f64,
     document_height: u32,
+    document_width: u32,
+    zoom: f32,
     revision: u64,
     visible: (u32, u32),
-    tiles: VecDeque<u32>,
-    pending_tiles: VecDeque<u32>,
+    visible_x: (u32, u32),
+    tiles: VecDeque<TileKey>,
+    pending_tiles: VecDeque<TileKey>,
     pressed: Option<(String, f64, f64, Instant)>,
     pointer: (f64, f64),
     requests: usize,
@@ -1421,8 +1450,11 @@ impl Actor {
             height: 900,
             scale: 1.0,
             document_height: 900,
+            document_width: 800,
+            zoom: 1.0,
             revision: 0,
             visible: (0, 900),
+            visible_x: (0, 1),
             tiles: VecDeque::new(),
             pending_tiles: VecDeque::new(),
             pressed: None,
@@ -1442,6 +1474,7 @@ impl Actor {
     }
     fn load(&mut self, html: &str, dark_paper: Option<u32>) -> Result<()> {
         self.last_html = html.to_owned();
+        self.zoom = 1.0;
         self.dark_paper = dark_paper;
         self.dark = dark_paper.is_some();
         self.metrics()?;
@@ -1500,6 +1533,9 @@ impl Actor {
             style.textContent='html{{overflow:auto!important;scrollbar-width:none!important}} html::-webkit-scrollbar{{display:none!important;width:0!important;height:0!important}} body{{overflow:visible!important;overflow-wrap:anywhere}} *,*::before,*::after{{animation:none!important;transition:none!important;caret-color:transparent!important}}';
             document.head.append(style);
             globalThis.overlookApplyDarkPaper = undefined;
+            // An own property shadows the window's named access to an element the
+            // email gave this id, which would otherwise stand in for our style.
+            globalThis.overlookFitStyle = null;
             globalThis.overlookPaperHoverTarget = null;
             globalThis.overlookPaperHasHover = false;
             if (paper !== null) {{
@@ -1752,15 +1788,22 @@ impl Actor {
             || matches!(&input, Input::Mouse(kind, _, _, _, buttons, _) if kind != "mouseMoved" || *buttons != 0);
         match input {
             Input::VisibleRange(top, bottom) => {
-                let range = (top.min(100_000), bottom.max(top).min(100_000));
+                let range = (top.min(MAX_DOCUMENT_HEIGHT), bottom.max(top).min(MAX_DOCUMENT_HEIGHT));
                 if range != self.visible {
                     self.visible = range;
                     self.schedule_tiles();
                 }
             }
-            Input::ForgetTile(top, revision) => {
+            Input::VisibleColumns(left, right) => {
+                let range = (left.min(MAX_DOCUMENT_WIDTH), right.max(left).min(MAX_DOCUMENT_WIDTH));
+                if range != self.visible_x {
+                    self.visible_x = range;
+                    self.schedule_tiles();
+                }
+            }
+            Input::ForgetTile(left, top, revision) => {
                 if revision == self.revision {
-                    self.tiles.retain(|t| *t != top);
+                    self.tiles.retain(|t| *t != TileKey { left, top });
                     self.schedule_tiles();
                 }
             }
@@ -1817,25 +1860,25 @@ impl Actor {
                     }
                 } else { button.as_str() };
                 // A pointer leaving the native surface has no document coordinate.
-                let viewport_y = if x < 0. && y < 0. { y } else { self.interaction_y(y)? };
-                self.pointer = (x, viewport_y);
+                let (viewport_x, viewport_y) = if x < 0. && y < 0. { (x, y) } else { self.interaction_point(x, y)? };
+                self.pointer = (viewport_x, viewport_y);
                 if kind == "mousePressed" && button == "left" {
-                    self.pressed = self.anchor(x, viewport_y)?.map(|url| (url, x, y, Instant::now()));
+                    self.pressed = self.anchor(viewport_x, viewport_y)?.map(|url| (url, x, y, Instant::now()));
                 }
                 if kind == "mouseReleased" && button == "left" {
                     if let Some((url, px, py, when)) = self.pressed.take() {
                         if when.elapsed() < Duration::from_secs(2)
                             && (x - px).abs() < 5.0
                             && (y - py).abs() < 5.0
-                            && self.anchor(x, viewport_y)?.as_ref() == Some(&url)
+                            && self.anchor(viewport_x, viewport_y)?.as_ref() == Some(&url)
                         {
                             emit(BrowserEvent::Link(url));
                         }
                     }
                 }
-                self.cdp.call("Input.dispatchMouseEvent", json!({"type":kind,"x":x,"y":viewport_y,"button":button,"buttons":buttons & 31,"clickCount":count.min(3)}))?;
+                self.cdp.call("Input.dispatchMouseEvent", json!({"type":kind,"x":viewport_x,"y":viewport_y,"button":button,"buttons":buttons & 31,"clickCount":count.min(3)}))?;
                 if self.dark {
-                    return Ok(self.update_pointer_state(x, viewport_y, emit)? || repaint);
+                    return Ok(self.update_pointer_state(viewport_x, viewport_y, emit)? || repaint);
                 }
             }
             // The native pane exclusively owns scrolling; never dispatch root wheels.
@@ -1910,8 +1953,8 @@ impl Actor {
         request_id: u64,
         emit: &impl Fn(BrowserEvent),
     ) -> Result<()> {
-        let viewport_y = self.interaction_y(y)?;
-        let args = json!([x, viewport_y]);
+        let (viewport_x, viewport_y) = self.interaction_point(x, y)?;
+        let args = json!([viewport_x, viewport_y]);
         let state = self.cdp.eval(format!(
             r#"(([x,y])=>{{
                 const sel=String(getSelection()||'');
@@ -1949,26 +1992,74 @@ impl Actor {
     fn measure_height(&mut self) -> Result<u32> {
         // Root scrollHeight has a viewport floor. Body geometry includes margins
         // and overflowing descendants without making short mail 900px tall.
-        let measured = self.cdp.eval(r#"(()=>{
-            const b=document.body, r=b.getBoundingClientRect(), c=getComputedStyle(b);
-            let h=Math.max(r.bottom+scrollY+parseFloat(c.marginBottom||0),
-                r.top+scrollY+b.scrollHeight+parseFloat(c.marginBottom||0));
+        // Under root zoom, body.scrollHeight alone stays unzoomed.
+        let zoom = self.zoom;
+        let measured = self.cdp.eval(format!(r#"(()=>{{
+            const b=document.body, r=b.getBoundingClientRect(), c=getComputedStyle(b), z={zoom};
+            let h=Math.max(r.bottom+scrollY+parseFloat(c.marginBottom||0)*z,
+                r.top+scrollY+(b.scrollHeight+parseFloat(c.marginBottom||0))*z);
             if(document.documentElement.scrollHeight>innerHeight)
                 h=Math.max(h,document.documentElement.scrollHeight);
             return Math.ceil(h);
-        })()"#.into())?;
-        Ok(measured.as_f64().unwrap_or(900.0).clamp(1.0, 100_000.0) as u32)
+        }})()"#))?;
+        Ok(measured.as_f64().unwrap_or(900.0).clamp(1.0, f64::from(MAX_DOCUMENT_HEIGHT)) as u32)
+    }
+
+    /// Shrinks a document wider than the view to fit it, down to `MIN_ZOOM`; past it
+    /// the document overflows and the reader scrolls sideways. Returns the zoom and the
+    /// document's width.
+    ///
+    /// The width is measured unzoomed every time, so percentage widths that grow with
+    /// the zoomed layout can't feed back into it. Overflow sized against the viewport
+    /// (`width:100%` plus padding) grows as the zoom shrinks, so zoom is dropped when
+    /// the page ends up wider than scaling predicts by over half the original
+    /// overflow, and what remains above `MIN_ZOOM` is clipped. The zoom reported is the one Chromium applied, which an email's
+    /// inline `!important` can override.
+    fn fit_width(&mut self) -> Result<(f32, u32)> {
+        let v = self.cdp.eval(format!(r#"(()=>{{
+            let s=globalThis.overlookFitStyle;
+            if(!s?.isConnected){{s=document.createElement('style');document.head.append(s);globalThis.overlookFitStyle=s;}}
+            s.textContent='';
+            const h=document.documentElement, natural=h.scrollWidth, view=h.clientWidth;
+            if(natural<=view+{OVERFLOW_SLACK})return [1, view];
+            const z=Math.floor(Math.max(view/natural,{MIN_ZOOM})*1000)/1000;
+            s.textContent=`html{{zoom:${{z}}!important}}`;
+            const applied=parseFloat(getComputedStyle(h).zoom)||1, after=h.scrollWidth;
+            if(applied>=1 || after-Math.max(view,natural*applied)>(natural-view)/2){{s.textContent='';return [1, view];}}
+            return [applied, applied<={MIN_ZOOM}+0.001 && after>view+{OVERFLOW_SLACK} ? after : view];
+        }})()"#))?;
+        let zoom = v[0].as_f64().unwrap_or(1.0).clamp(0.05, 1.0) as f32;
+        let width = v[1].as_f64().unwrap_or(0.0).clamp(f64::from(self.width), f64::from(MAX_DOCUMENT_WIDTH)) as u32;
+        Ok((zoom, width))
+    }
+
+    fn layout_changed(&mut self) -> Result<bool> {
+        if self.fit_width()? != (self.zoom, self.document_width) {
+            return Ok(true);
+        }
+        Ok(self.measure_height()? != self.document_height)
+    }
+
+    /// Wide documents are captured in columns, so a tile's size doesn't grow with them.
+    fn column_width(&self) -> u32 {
+        self.width.max(TILE_WIDTH)
     }
 
     fn refresh_layout(&mut self, emit: &impl Fn(BrowserEvent)) -> Result<()> {
         if self.dark {
             self.cdp.eval("globalThis.overlookApplyDarkPaper()".into())?;
         }
+        (self.zoom, self.document_width) = self.fit_width()?;
         self.document_height = self.measure_height()?;
         self.revision = self.revision.wrapping_add(1);
         self.tiles.clear();
         emit(BrowserEvent::TileInvalidate { revision: self.revision });
-        emit(BrowserEvent::Layout { width: self.width, height: self.document_height });
+        emit(BrowserEvent::Layout {
+            width: self.width,
+            height: self.document_height,
+            zoom: self.zoom,
+            document_width: self.document_width,
+        });
         self.schedule_tiles();
         Ok(())
     }
@@ -1976,11 +2067,20 @@ impl Actor {
     fn schedule_tiles(&mut self) {
         self.pending_tiles.clear();
         let (top, bottom) = self.visible;
-        let end = bottom.saturating_add(512).min(self.document_height);
-        let start = top.saturating_sub(512) / 512 * 512;
-        // Prioritize the actual visible area, then its overscan.
-        let mut wanted: Vec<_> = (start..end).step_by(512).collect();
-        wanted.sort_by_key(|t| if *t + 512 > top && *t < bottom { 0 } else { 1 });
+        let end = bottom.saturating_add(TILE_HEIGHT).min(self.document_height);
+        let start = top.saturating_sub(TILE_HEIGHT) / TILE_HEIGHT * TILE_HEIGHT;
+        let col = self.column_width();
+        let first = self.visible_x.0.min(self.document_width.saturating_sub(1)) / col * col;
+        let last = self.visible_x.1.min(self.document_width).max(first + 1);
+        let columns: Vec<_> = (first..last).step_by(col as usize).collect();
+        let mut wanted: Vec<_> = (start..end)
+            .step_by(TILE_HEIGHT as usize)
+            .flat_map(|t| columns.iter().map(move |&left| TileKey { left, top: t }))
+            .collect();
+        // The visible rows first, then overscan by distance, cut to what the caches hold.
+        let distance = |t: u32| if t + TILE_HEIGHT > top && t < bottom { 0 } else if t >= bottom { t - bottom + 1 } else { top - t };
+        wanted.sort_by_key(|key| (distance(key.top), key.left));
+        wanted.truncate(TILE_LIMIT);
         for t in wanted {
             if let Some(i) = self.tiles.iter().position(|cached| *cached == t) {
                 self.tiles.remove(i);
@@ -1992,9 +2092,11 @@ impl Actor {
     }
 
     fn capture_next_tile(&mut self, emit: &impl Fn(BrowserEvent)) -> Result<()> {
-        let Some(top) = self.pending_tiles.pop_front() else { return Ok(()); };
-        let height = 512.min(self.document_height.saturating_sub(top));
-        if height == 0 { return Ok(()); }
+        let Some(key) = self.pending_tiles.pop_front() else { return Ok(()); };
+        let TileKey { left, top } = key;
+        let height = TILE_HEIGHT.min(self.document_height.saturating_sub(top));
+        let width = self.column_width().min(self.document_width.saturating_sub(left));
+        if height == 0 || width == 0 { return Ok(()); }
         // Chromium hangs when a clip rounds below one physical pixel (e.g.
         // a 1-CSS-pixel tail at DPR 0.5). Pad the raster, not document geometry;
         // the native document surface clips the tiny padded remainder.
@@ -2002,26 +2104,31 @@ impl Actor {
         let result = self.cdp.call("Page.captureScreenshot", json!({
             "format":"png", "optimizeForSpeed":true, "fromSurface":true,
             "captureBeyondViewport":true,
-            "clip":{"x":0,"y":top,"width":self.width,"height":height,"scale":1}
+            "clip":{"x":left,"y":top,"width":width,"height":height,"scale":1}
         }))?;
         let encoded = result["data"].as_str().ok_or("Missing Chromium tile")?;
         if encoded.len() > 24 * 1024 * 1024 { return Err("Browser tile size limit exceeded".into()); }
         let png = B64.decode(encoded).map_err(|_| "Invalid Chromium tile")?;
-        self.tiles.push_back(top);
-        if self.tiles.len() > 12 { self.tiles.pop_front(); }
-        emit(BrowserEvent::Tile { png, width: self.width, height, top, revision: self.revision });
+        self.tiles.push_back(key);
+        if self.tiles.len() > TILE_LIMIT { self.tiles.pop_front(); }
+        emit(BrowserEvent::Tile { png, view_width: self.width, left, width, height, top, revision: self.revision });
         Ok(())
     }
 
-    fn interaction_y(&mut self, doc_y: f64) -> Result<f64> {
-        let y = doc_y.clamp(0.0, 100_000.0);
+    /// Chromium hit-tests only inside its viewport: scrolls it to a document point
+    /// and returns that point in viewport coordinates.
+    fn interaction_point(&mut self, doc_x: f64, doc_y: f64) -> Result<(f64, f64)> {
+        let x = doc_x.clamp(0.0, f64::from(MAX_DOCUMENT_WIDTH));
+        let y = doc_y.clamp(0.0, f64::from(MAX_DOCUMENT_HEIGHT));
         let v = self.cdp.eval(format!(r#"(()=>{{
-            const y={y};
-            if(y<scrollY || y>=scrollY+innerHeight)
-                scrollTo({{left:0,top:Math.max(0,y-innerHeight/2),behavior:'instant'}});
-            return y-scrollY;
+            const x={x}, y={y};
+            let left=scrollX, top=scrollY;
+            if(y<top || y>=top+innerHeight) top=Math.max(0,y-innerHeight/2);
+            if(x<left || x>=left+innerWidth) left=Math.max(0,x-innerWidth/2);
+            if(left!==scrollX || top!==scrollY) scrollTo({{left,top,behavior:'instant'}});
+            return [x-scrollX, y-scrollY];
         }})()"#))?;
-        Ok(v.as_f64().unwrap_or(y))
+        Ok((v[0].as_f64().unwrap_or(x), v[1].as_f64().unwrap_or(y)))
     }
 
     #[cfg(test)]
@@ -2513,7 +2620,7 @@ mod tests {
                 actor.input(Input::VisibleRange(0, height), &|_| {}).unwrap();
                 let events = Mutex::new(Vec::new());
                 while !actor.pending_tiles.is_empty() {
-                    let top = *actor.pending_tiles.front().unwrap();
+                    let top = actor.pending_tiles.front().unwrap().top;
                     if let Err(error) = actor.capture_next_tile(&|e| events.lock().unwrap().push(e)) {
                         let detail = format!("doc={height} dpr={scale} top={top} CSS-height={} capture: {error}", 512.min(height - top));
                         eprintln!("synthetic CAPTURE ERROR {detail}");
@@ -2739,10 +2846,10 @@ mod tests {
                     for (i, h) in handles.iter().enumerate() {
                         for event in h.drain_events() {
                             match event {
-                                BrowserEvent::Tile { png, top, revision, .. } => {
+                                BrowserEvent::Tile { png, left, top, revision, .. } => {
                                     tiles[i] += 1;
                                     if let Err(e) = image::load_from_memory(&png) { failures.push(format!("invalid synthetic tile: {e}")); } else { decoded += 1; }
-                                    h.forget_tile(top, revision);
+                                    h.forget_tile(left, top, revision);
                                 }
                                 BrowserEvent::Error(e) => failures.push(format!("simultaneous={simultaneous} round={round} actor={i}: {e}")),
                                 _ => {}
@@ -3293,10 +3400,10 @@ mod tests {
             wake: None,
             stop: Arc::new(AtomicBool::new(false)),
         };
-        for (top, revision) in [(0, 1), (512, 1), (0, 1)] {
-            push_event(&inner, BrowserEvent::Tile { png: vec![], width: 800, height: 512, top, revision });
+        for (left, width, top, revision) in [(0, 1024, 0, 1), (0, 1024, 512, 1), (0, 1024, 0, 1), (1024, 276, 0, 1)] {
+            push_event(&inner, BrowserEvent::Tile { png: vec![], view_width: 470, left, width, height: 512, top, revision });
         }
-        assert_eq!(inner.events.lock().unwrap().len(), 2);
+        assert_eq!(inner.events.lock().unwrap().len(), 3);
         push_event(&inner, BrowserEvent::TileInvalidate { revision: 2 });
         assert_eq!(inner.events.lock().unwrap().len(), 1);
         let handle = BrowserHandle(Arc::new(inner));
@@ -3444,6 +3551,122 @@ mod tests {
 
     #[test]
     #[ignore = "runs real sandboxed Chromium"]
+    fn chromium_shrinks_wide_documents_to_fit() {
+        let mut actor = Actor::start(Arc::new(AtomicBool::new(false)), false).unwrap();
+        actor.load("<style>body{margin:0}</style><table style='width:700px;border-collapse:collapse'><tr><td style='height:1000px;padding:0;background:red'>wide</td></tr></table><a href='https://example.org/fit' style='display:block;width:700px;height:400px'>link</a><div style='width:50%;height:10px'></div>", None).unwrap();
+        actor.input(Input::Resize(470, 900, 1.0), &|_| {}).unwrap();
+        let events = Mutex::new(Vec::new());
+        let emit = |e| events.lock().unwrap().push(e);
+        actor.refresh_layout(&emit).unwrap();
+        let zoom = 470.0_f64 / 700.0;
+        assert!((f64::from(actor.zoom) - zoom).abs() < 0.002, "{}", actor.zoom);
+        let expected = (1410.0 * zoom) as u32;
+        assert!(actor.document_height.abs_diff(expected) <= 2, "{} vs {expected}", actor.document_height);
+        assert!(events.lock().unwrap().iter().any(|e| matches!(e, BrowserEvent::Layout { width: 470, zoom, .. } if *zoom < 1.0)));
+        assert_eq!(actor.cdp.eval("document.documentElement.scrollWidth<=document.documentElement.clientWidth".into()).unwrap(), true);
+        assert_eq!(actor.anchor(460.0, 1100.0 * zoom).unwrap().as_deref(), Some("https://example.org/fit"));
+        assert!(!actor.layout_changed().unwrap());
+        actor.input(Input::Resize(800, 900, 1.0), &|_| {}).unwrap();
+        actor.refresh_layout(&|_| {}).unwrap();
+        assert_eq!(actor.zoom, 1.0);
+        assert!(actor.document_height.abs_diff(1410) <= 1, "{}", actor.document_height);
+
+        actor.load("<style>body{margin:0}</style><div style='width:474px;height:50px'></div><img style='max-width:100%' width=900 height=10>", None).unwrap();
+        actor.input(Input::Resize(470, 900, 1.0), &|_| {}).unwrap();
+        actor.refresh_layout(&|_| {}).unwrap();
+        assert_eq!(actor.zoom, 1.0);
+    }
+
+    #[test]
+    #[ignore = "runs real sandboxed Chromium"]
+    fn chromium_stops_shrinking_at_the_minimum_and_tiles_columns() {
+        let mut actor = Actor::start(Arc::new(AtomicBool::new(false)), false).unwrap();
+        actor.load("<style>body{margin:0}</style><div style='display:flex;width:2000px;height:300px'><div style='width:1400px;background:#f00'></div><a href='https://example.org/far' style='display:block;width:600px;background:#00f'></a></div>", None).unwrap();
+        actor.input(Input::Resize(470, 900, 1.0), &|_| {}).unwrap();
+        let events = Mutex::new(Vec::new());
+        let emit = |e| events.lock().unwrap().push(e);
+        actor.refresh_layout(&emit).unwrap();
+        assert_eq!(actor.zoom, MIN_ZOOM);
+        assert!(actor.document_width.abs_diff(1300) <= 2, "{}", actor.document_width);
+        assert!(actor.document_height.abs_diff(195) <= 2, "{}", actor.document_height);
+        assert!(!actor.layout_changed().unwrap());
+        assert!(events.lock().unwrap().iter().any(|e| matches!(e, BrowserEvent::Layout { width: 470, document_width, .. } if *document_width > 470)));
+
+        actor.input(Input::VisibleRange(0, 195), &emit).unwrap();
+        assert_eq!(actor.pending_tiles.iter().copied().collect::<Vec<_>>(), vec![TileKey { left: 0, top: 0 }]);
+        actor.input(Input::VisibleColumns(900, 1300), &emit).unwrap();
+        assert_eq!(
+            actor.pending_tiles.iter().copied().collect::<Vec<_>>(),
+            vec![TileKey { left: 0, top: 0 }, TileKey { left: 1024, top: 0 }]
+        );
+        let pixel = |left: u32, x: u32| {
+            events.lock().unwrap().iter().rev().find_map(|e| match e {
+                BrowserEvent::Tile { png, left: l, .. } if *l == left => {
+                    Some(image::load_from_memory(png).unwrap().into_rgb8().get_pixel(x, 50).0)
+                }
+                _ => None,
+            }).unwrap()
+        };
+        while !actor.pending_tiles.is_empty() { actor.capture_next_tile(&emit).unwrap(); }
+        assert!(events.lock().unwrap().iter().any(|e| matches!(e, BrowserEvent::Tile { left: 1024, width, .. } if width.abs_diff(276) <= 2)));
+        assert_eq!(pixel(0, 100), [255, 0, 0]);
+        assert_eq!(pixel(0, 1000), [0, 0, 255]);
+        assert_eq!(pixel(1024, 100), [0, 0, 255]);
+
+        actor.input(Input::Mouse("mousePressed".into(), 1200., 50., "left".into(), 1, 1), &emit).unwrap();
+        actor.input(Input::Mouse("mouseReleased".into(), 1200., 50., "left".into(), 0, 1), &emit).unwrap();
+        assert!(events.lock().unwrap().iter().any(|e| matches!(e, BrowserEvent::Link(url) if url == "https://example.org/far")));
+        let (x, _) = actor.interaction_point(1200., 50.).unwrap();
+        let scroll_x = actor.cdp.eval("scrollX".into()).unwrap().as_f64().unwrap();
+        assert!(scroll_x > 0. && (0. ..470.).contains(&x) && (x + scroll_x - 1200.).abs() < 1., "{x} {scroll_x}");
+        actor.refresh_layout(&emit).unwrap();
+        while !actor.pending_tiles.is_empty() { actor.capture_next_tile(&emit).unwrap(); }
+        assert_eq!(pixel(0, 100), [255, 0, 0], "tiles are in document coordinates whatever Chromium's own scroll");
+        assert_eq!(pixel(1024, 100), [0, 0, 255]);
+    }
+
+    #[test]
+    #[ignore = "runs real sandboxed Chromium"]
+    fn chromium_two_visible_columns_settle_within_the_tile_caches() {
+        let mut actor = Actor::start(Arc::new(AtomicBool::new(false)), false).unwrap();
+        actor.load("<style>body{margin:0}</style><div style='width:2000px;height:8000px;background:linear-gradient(#f00,#00f)'></div>", None).unwrap();
+        actor.input(Input::Resize(470, 900, 1.0), &|_| {}).unwrap();
+        actor.refresh_layout(&|_| {}).unwrap();
+        assert!(actor.document_width > 1024);
+        // The reader's own overscan already pads the visible rows by 512.
+        actor.input(Input::VisibleRange(1500 - 512, 2400 + 512), &|_| {}).unwrap();
+        actor.input(Input::VisibleColumns(800, 1270), &|_| {}).unwrap();
+        assert!(actor.pending_tiles.len() <= TILE_LIMIT);
+        assert!(actor.pending_tiles.iter().any(|k| k.left == 1024));
+        while !actor.pending_tiles.is_empty() { actor.capture_next_tile(&|_| {}).unwrap(); }
+        actor.schedule_tiles();
+        assert!(actor.pending_tiles.is_empty(), "every wanted tile stays cached, so nothing is captured again");
+    }
+
+    #[test]
+    #[ignore = "runs real sandboxed Chromium"]
+    fn chromium_drops_zoom_that_cannot_fit_and_resists_sender_markup() {
+        let mut actor = Actor::start(Arc::new(AtomicBool::new(false)), false).unwrap();
+        let mut fit = |html: &str| {
+            actor.load(html, None).unwrap();
+            actor.input(Input::Resize(500, 900, 1.0), &|_| {}).unwrap();
+            actor.refresh_layout(&|_| {}).unwrap();
+            (actor.zoom, actor.document_width, actor.cdp.eval("document.body.innerText.trim()".into()).unwrap())
+        };
+        let (zoom, width, _) = fit("<style>body{margin:0}</style><div style='width:100%;padding:0 30px'>x</div>");
+        assert_eq!((zoom, width), (1.0, 500), "viewport-sized overflow grows as zoom shrinks, so it is clipped");
+        let (zoom, width, _) = fit("<style>body{margin:0}</style><table style='width:700px'><tr><td>t</td></tr></table><div style='width:100%;padding:0 30px'>x</div>");
+        assert!(zoom < 1.0 && zoom > MIN_ZOOM, "{zoom}");
+        assert_eq!(width, 500, "what zoom leaves above the minimum is clipped, not scrolled");
+        let (zoom, _, text) = fit("<style>body{margin:0}</style><div id='overlookFitStyle'>keep</div><table style='width:700px'><tr><td>t</td></tr></table>");
+        assert!(zoom < 1.0, "{zoom}");
+        assert_eq!(text, "keep\nt");
+        let (zoom, _, _) = fit("<html style='zoom:1!important'><body style='margin:0'><table style='width:700px'><tr><td>t</td></tr></table></body></html>");
+        assert_eq!(zoom, 1.0, "a zoom the email overrode is not reported");
+    }
+
+    #[test]
+    #[ignore = "runs real sandboxed Chromium"]
     fn chromium_document_tiles_and_interaction() {
         let mut actor = Actor::start(Arc::new(AtomicBool::new(false)), false).unwrap();
         actor.load("<style>body{margin:0}html{scroll-behavior:smooth}</style><div style='height:1024px;background:red'>Unicode café 日本語 🦀</div><a style='display:block;height:1024px;background:blue' href='https://example.org/deep'>Deep link</a><div style='height:4000px;background:green'></div>", None).unwrap();
@@ -3453,7 +3676,7 @@ mod tests {
         actor.refresh_layout(&emit).unwrap();
         assert_eq!(actor.height, 900);
         assert!(actor.document_height >= 6048);
-        assert!(events.lock().unwrap().iter().any(|e| matches!(e, BrowserEvent::Layout { width: 760, height } if *height >= 6048)));
+        assert!(events.lock().unwrap().iter().any(|e| matches!(e, BrowserEvent::Layout { width: 760, height, .. } if *height >= 6048)));
         assert_eq!(actor.cdp.eval("getComputedStyle(document.documentElement).scrollbarWidth".into()).unwrap(), "none");
         let revision = actor.revision;
         while !actor.pending_tiles.is_empty() { actor.capture_next_tile(&emit).unwrap(); }
@@ -3478,14 +3701,14 @@ mod tests {
         actor.input(Input::VisibleRange(1024, 1536), &emit).unwrap();
         actor.capture_next_tile(&emit).unwrap();
         assert_eq!(events.lock().unwrap().len(), count);
-        actor.input(Input::ForgetTile(1024, revision.wrapping_sub(1)), &emit).unwrap();
+        actor.input(Input::ForgetTile(0, 1024, revision.wrapping_sub(1)), &emit).unwrap();
         assert!(actor.pending_tiles.is_empty());
-        actor.input(Input::ForgetTile(1024, revision), &emit).unwrap();
-        assert!(actor.pending_tiles.contains(&1024), "Frontend eviction must make the engine tile eligible again");
+        actor.input(Input::ForgetTile(0, 1024, revision), &emit).unwrap();
+        assert!(actor.pending_tiles.contains(&TileKey { left: 0, top: 1024 }), "Frontend eviction must make the engine tile eligible again");
         while !actor.pending_tiles.is_empty() { actor.capture_next_tile(&emit).unwrap(); }
         assert!(events.lock().unwrap().len() > count);
         actor.input(Input::VisibleRange(4096, 4608), &emit).unwrap();
-        assert_eq!(actor.pending_tiles.front(), Some(&4096));
+        assert_eq!(actor.pending_tiles.front(), Some(&TileKey { left: 0, top: 4096 }));
         actor.capture_next_tile(&emit).unwrap();
         assert_eq!(actor.cdp.eval("scrollY".into()).unwrap(), 0);
         actor.cdp.eval("document.body.tabIndex=-1;document.body.focus({preventScroll:true});window.scrollTo({top:0,behavior:'instant'})".into()).unwrap();
