@@ -49,7 +49,7 @@ use crate::SETTING_APPEARANCE;
 pub use account_setup::{AccountSetup, SetupMode};
 pub use calendar::{CalView, Module, NewEvent};
 pub use composer::Composer;
-pub(crate) use composer_window::WindowSetup;
+pub(crate) use composer_window::{WeakWindowOwner, WindowSetup};
 pub(crate) use reminders::ReminderWindow;
 pub use settings::{SettingsPage, SettingsState};
 pub(crate) use shortcuts::{apply_keybindings as apply_shortcuts, current_shortcuts, KeyboardSettingsState};
@@ -866,14 +866,14 @@ pub struct MailWindow {
     pub(crate) preparing_docs: std::cell::RefCell<HashMap<String, reader::PreparedDocKey>>,
     composer: Option<Composer>,
     /// Set in a pop-out composer window: the main window it belongs to.
-    composer_owner: Option<composer_window::WindowOwner>,
+    composer_owner: Option<composer_window::WeakWindowOwner>,
     detached_composers: HashMap<DraftId, composer_window::DetachedComposer>,
     /// Set in a folder window ("Open in New Window"): the main window it belongs to.
-    folder_owner: Option<composer_window::WindowOwner>,
+    folder_owner: Option<composer_window::WeakWindowOwner>,
     /// In the main window: the folder windows opened from it.
     folder_windows: Vec<folder_window::FolderWindow>,
     /// Set in a standalone message window: the main window it belongs to.
-    message_owner: Option<composer_window::WindowOwner>,
+    message_owner: Option<composer_window::WeakWindowOwner>,
     /// In the main window: the standalone message windows opened from it.
     message_windows: Vec<email_modal::MessageWindow>,
     /// The New/Rename folder dialog, when open.
@@ -1018,9 +1018,9 @@ impl MailWindow {
         let reminder_service = matches!(setup, WindowSetup::ReminderService(_));
         let (appearance, composer_owner, folder_owner, message_owner, shared_providers, folder, message_view) = match setup {
             WindowSetup::Mail(appearance) | WindowSetup::ReminderService(appearance) => (appearance, None, None, None, None, None, None),
-            WindowSetup::Composer { appearance, owner, providers } => (appearance, Some(owner), None, None, Some(providers), None, None),
-            WindowSetup::Folder { appearance, owner, providers, account, view } => (appearance, None, Some(owner), None, Some(providers), Some((account, view)), None),
-            WindowSetup::Message { appearance, owner, providers, account, view } => (appearance, None, None, Some(owner), Some(providers), None, Some((account, view))),
+            WindowSetup::Composer { appearance, owner, providers } => (appearance, Some(owner.downgrade()), None, None, Some(providers), None, None),
+            WindowSetup::Folder { appearance, owner, providers, account, view } => (appearance, None, Some(owner.downgrade()), None, Some(providers), Some((account, view)), None),
+            WindowSetup::Message { appearance, owner, providers, account, view } => (appearance, None, None, Some(owner.downgrade()), Some(providers), None, Some((account, view))),
         };
         #[cfg(target_os = "macos")]
         if !reminder_service {
@@ -1089,6 +1089,9 @@ impl MailWindow {
             InputEvent::Blur => this.close_search_autocomplete(cx),
             InputEvent::Change => {
                 let value = state.read(cx).value().to_string();
+                if !search::should_apply_search_input_change(&this.search_query, &value) {
+                    return;
+                }
                 this.search_autocomplete.open = true;
                 this.set_search(value, window, cx);
                 this.refresh_search_suggestions(window, cx);
@@ -4123,7 +4126,7 @@ impl MailWindow {
         let acct = self.account.id.clone();
         let other_accounts: Vec<AccountId> = accounts.iter().filter(|a| *a != &acct).cloned().collect();
         let window_handle = window.window_handle();
-        let owner = self.window_owner();
+        let is_detached = self.is_detached();
         cx.spawn(async move |this, cx| {
             let (errors, index, count, other_indexes) = cx
                 .background_spawn({
@@ -4184,7 +4187,7 @@ impl MailWindow {
                             }
                         }
                         // Show the change in the other windows now rather than after the sync.
-                        if this.window_owner().is_some() {
+                        if this.is_detached() {
                             this.notify_owner(cx);
                         } else {
                             this.reload_folder_windows(accounts.clone(), cx);
@@ -4214,15 +4217,26 @@ impl MailWindow {
                         tracing::warn!("could not save queued change after window close: {e}");
                     }
                 }
-                if let Some(owner) = owner {
+                if is_detached {
                     let _ = cx.update(|cx| {
-                        owner.parent.update(cx, |main, cx| {
-                            main.mark_counts_stale(accounts.iter().cloned());
-                            main.reload(cx);
-                            main.reload_folder_windows(accounts.iter().cloned(), cx);
-                        });
-                        let _ = owner.window.update(cx, |_, window, cx| {
-                            owner.parent.update(cx, |main, cx| {
+                        if let Some((parent, window)) = crate::lifecycle::live_main(cx) {
+                            parent.update(cx, |main, cx| {
+                                main.mark_counts_stale(accounts.iter().cloned());
+                                main.reload(cx);
+                                main.reload_folder_windows(accounts.iter().cloned(), cx);
+                            });
+                            let _ = window.update(cx, |_, window, cx| {
+                                parent.update(cx, |main, cx| {
+                                    for acct in sync_accounts.iter().cloned() {
+                                        main.next_retry.remove(&acct);
+                                        if main.connected(&acct) {
+                                            main.sync_account(acct, window, cx);
+                                        }
+                                    }
+                                });
+                            });
+                        } else {
+                            crate::lifecycle::with_sync_owner(cx, |main, window, cx| {
                                 for acct in sync_accounts.iter().cloned() {
                                     main.next_retry.remove(&acct);
                                     if main.connected(&acct) {
@@ -4230,7 +4244,7 @@ impl MailWindow {
                                     }
                                 }
                             });
-                        });
+                        }
                     });
                 }
             }
@@ -5019,9 +5033,13 @@ impl MailWindow {
     /// The Sync button: every account syncs now (ignoring retry pauses) and checks all its
     /// folders and messages against the server, repairing whatever drifted.
     pub(crate) fn sync_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(owner) = self.window_owner() {
-            let parent = owner.parent.clone();
-            owner.window.update(cx, |_, window, cx| parent.update(cx, |this, cx| this.sync_now(window, cx))).ok();
+        if self.is_detached() {
+            if let Some(owner) = self.live_window_owner(cx) {
+                let parent = owner.parent;
+                owner.window.update(cx, |_, window, cx| parent.update(cx, |this, cx| this.sync_now(window, cx))).ok();
+            } else {
+                crate::lifecycle::with_sync_owner(cx, |this, window, cx| this.sync_now(window, cx));
+            }
             return;
         }
         let active = self.account.id.clone();
@@ -5044,9 +5062,13 @@ impl MailWindow {
     /// blocks another.
     pub(crate) fn sync_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Only the main window syncs; composer and folder windows hand the request over.
-        if let Some(owner) = self.window_owner() {
-            let parent = owner.parent.clone();
-            owner.window.update(cx, |_, window, cx| parent.update(cx, |this, cx| this.sync_all(window, cx))).ok();
+        if self.is_detached() {
+            if let Some(owner) = self.live_window_owner(cx) {
+                let parent = owner.parent;
+                owner.window.update(cx, |_, window, cx| parent.update(cx, |this, cx| this.sync_all(window, cx))).ok();
+            } else {
+                crate::lifecycle::with_sync_owner(cx, |this, window, cx| this.sync_all(window, cx));
+            }
             return;
         }
         self.expire_idle_sessions(window, cx);
@@ -5314,9 +5336,9 @@ impl MailWindow {
             self.close_search_autocomplete(cx);
         } else if !self.search_query.is_empty() {
             self.close_search_autocomplete(cx);
+            self.set_search(String::new(), window, cx);
             let input = self.search_input.clone();
             input.update(cx, |s, cx| s.set_value("", window, cx));
-            self.set_search(String::new(), window, cx);
             self.list_focus.focus(window, cx);
         } else {
             self.focus_current_module(window, cx);

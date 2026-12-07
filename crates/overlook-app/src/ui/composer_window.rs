@@ -10,6 +10,36 @@ pub(crate) struct WindowOwner {
     pub(super) window: AnyWindowHandle,
 }
 
+/// Weak reference to the originating main window stored by detached windows so a closed
+/// main window's `Entity<MailWindow>` is dropped instead of leaking.
+#[derive(Clone)]
+pub(crate) struct WeakWindowOwner {
+    pub(super) parent: WeakEntity<MailWindow>,
+    pub(super) window: AnyWindowHandle,
+}
+
+impl WindowOwner {
+    pub(crate) fn downgrade(&self) -> WeakWindowOwner {
+        WeakWindowOwner {
+            parent: self.parent.downgrade(),
+            window: self.window,
+        }
+    }
+}
+
+impl WeakWindowOwner {
+    pub(crate) fn new(parent: WeakEntity<MailWindow>, window: AnyWindowHandle) -> Self {
+        Self { parent, window }
+    }
+
+    pub(crate) fn upgrade(&self) -> Option<WindowOwner> {
+        self.parent.upgrade().map(|parent| WindowOwner {
+            parent,
+            window: self.window,
+        })
+    }
+}
+
 /// What a standalone message window opens on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MessageTarget {
@@ -59,7 +89,10 @@ impl MailWindow {
 
     pub(super) fn activate_detached_draft(&mut self, id: &DraftId, cx: &mut Context<Self>) -> bool {
         let me = cx.entity_id();
-        if let Some(owner) = self.window_owner() {
+        if self.is_detached() {
+            let Some(owner) = self.live_window_owner(cx) else {
+                return false;
+            };
             return owner
                 .parent
                 .update(cx, |main, cx| main.activate_existing_draft(id, Some(owner.window), me, cx));
@@ -119,7 +152,10 @@ impl MailWindow {
         cx: &mut Context<Self>,
     ) -> bool {
         let me = cx.entity_id();
-        if let Some(owner) = self.window_owner() {
+        if self.is_detached() {
+            let Some(owner) = self.live_window_owner(cx) else {
+                return false;
+            };
             let main_matches = owner
                 .parent
                 .read(cx)
@@ -226,12 +262,13 @@ impl MailWindow {
         let prefs = self.prefs.clone();
         let account_prefs = self.account_prefs.clone();
         let remote_allowed = self.remote_allowed.clone();
-        let owner = self.window_owner().unwrap_or_else(|| WindowOwner {
+        let in_detached_window = self.is_detached();
+        let live_owner = self.live_window_owner(cx);
+        let owner = live_owner.clone().unwrap_or_else(|| WindowOwner {
             parent: cx.entity(),
             window: window.window_handle(),
         });
         let owner_entity = owner.parent.clone();
-        let in_detached_window = self.window_owner().is_some();
         let setup = WindowSetup::Composer {
             appearance: self.appearance,
             owner,
@@ -263,7 +300,10 @@ impl MailWindow {
                 let parent = owner_entity.downgrade();
                 let closed = cx.on_window_closed(move |cx, closed| {
                     if closed == handle.window_id() {
-                        parent
+                        let target = crate::lifecycle::live_main(cx)
+                            .map(|(view, _)| view.downgrade())
+                            .unwrap_or_else(|| parent.clone());
+                        target
                             .update(cx, |this, cx| {
                                 this.detached_composers.retain(|_, d| d.window.window_id() != closed);
                                 this.reload_mail(cx);
@@ -276,12 +316,12 @@ impl MailWindow {
                     editor: editor.downgrade(),
                     _closed: closed,
                 };
-                if in_detached_window {
-                    owner_entity.update(cx, |main, _| {
+                if !in_detached_window {
+                    self.detached_composers.insert(id, detached);
+                } else if let Some(main_owner) = live_owner {
+                    main_owner.parent.update(cx, |main, _| {
                         main.detached_composers.insert(id, detached);
                     });
-                } else {
-                    self.detached_composers.insert(id, detached);
                 }
                 self.composer = None;
                 if self.is_message_window() {
@@ -349,22 +389,20 @@ impl MailWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(owner) = self
-            .composer_owner
-            .clone()
-            .or_else(|| self.message_owner.clone())
-        else {
+        if self.composer_owner.is_none() && self.message_owner.is_none() {
             self.announce_queued_send(draft, window, cx);
             return;
-        };
-        let routed = owner
-            .window
-            .update(cx, |_, window, cx| {
-                owner
-                    .parent
-                    .update(cx, |this, cx| this.announce_queued_send(draft, window, cx));
-            })
-            .is_ok();
+        }
+        let routed = self.live_window_owner(cx).is_some_and(|owner| {
+            owner
+                .window
+                .update(cx, |_, window, cx| {
+                    owner
+                        .parent
+                        .update(cx, |this, cx| this.announce_queued_send(draft, window, cx));
+                })
+                .is_ok()
+        });
         if routed {
             window.remove_window();
         } else {
@@ -381,9 +419,9 @@ impl MailWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(owner) = self.window_owner() else {
+        if !self.is_detached() {
             return false;
-        };
+        }
         let schedule = |parent: &Entity<MailWindow>, window: &mut Window, cx: &mut App| {
             parent.update(cx, |this, cx| {
                 if delay.is_zero() {
@@ -401,21 +439,27 @@ impl MailWindow {
                 .detach();
             });
         };
-        if owner
-            .window
-            .update(cx, |_, window, cx| schedule(&owner.parent, window, cx))
-            .is_err()
-        {
-            schedule(&owner.parent, window, cx);
+        if let Some(owner) = self.live_window_owner(cx) {
+            if owner
+                .window
+                .update(cx, |_, window, cx| schedule(&owner.parent, window, cx))
+                .is_ok()
+            {
+                return true;
+            }
         }
-        true
+        if let Some(sync_view) = crate::lifecycle::sync_owner(cx) {
+            schedule(&sync_view, window, cx);
+            return true;
+        }
+        false
     }
 
     /// Tells the main window (and through it, the other folder windows) that this
     /// detached window changed the store.
     pub(super) fn notify_owner(&self, cx: &mut Context<Self>) {
-        if let Some(owner) = self.window_owner() {
-            let parent = owner.parent.clone();
+        if let Some(owner) = self.live_window_owner(cx) {
+            let parent = owner.parent;
             // This window's account changed in the store; the main window recounts it.
             let changed = self.account.id.clone();
             cx.defer(move |cx| {
@@ -426,6 +470,37 @@ impl MailWindow {
                 });
             });
         }
+    }
+
+    pub(crate) fn adopt_detached_composer(
+        &mut self,
+        id: DraftId,
+        window: AnyWindowHandle,
+        editor: WeakEntity<MailWindow>,
+        cx: &mut Context<Self>,
+    ) {
+        let parent = cx.entity().downgrade();
+        let closed = cx.on_window_closed(move |cx, closed| {
+            if closed == window.window_id() {
+                let target = crate::lifecycle::live_main(cx)
+                    .map(|(view, _)| view.downgrade())
+                    .unwrap_or_else(|| parent.clone());
+                target
+                    .update(cx, |this, cx| {
+                        this.detached_composers.retain(|_, d| d.window.window_id() != closed);
+                        this.reload_mail(cx);
+                    })
+                    .ok();
+            }
+        });
+        self.detached_composers.insert(
+            id,
+            DetachedComposer {
+                window,
+                editor,
+                _closed: closed,
+            },
+        );
     }
 
     pub(super) fn render_composer_window(&self, cx: &mut Context<Self>) -> impl IntoElement {

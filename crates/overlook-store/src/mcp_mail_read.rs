@@ -92,15 +92,22 @@ impl Store {
             )?;
             let count = MAX_HITS as i64 + 1;
             let mut messages = match selection {
-                McpMailSelection::Search(query) => load_messages_with(
-                    tx,
-                    &format!("WHERE m.id IN (
-                        SELECT m.id FROM messages_fts JOIN messages m ON m.rowid=messages_fts.rowid
-                        WHERE {SCOPE} AND messages_fts MATCH ?5
-                        ORDER BY m.date DESC, m.id LIMIT ?6)"),
-                    params![account.0, folder, after, before, fts_query(query), count],
-                    false,
-                )?,
+                McpMailSelection::Search(query) => {
+                    let fts = fts_query(query);
+                    if fts.is_empty() {
+                        Vec::new()
+                    } else {
+                        load_messages_with(
+                            tx,
+                            &format!("WHERE m.id IN (
+                                SELECT m.id FROM messages_fts JOIN messages m ON m.rowid=messages_fts.rowid
+                                WHERE {SCOPE} AND messages_fts MATCH ?5
+                                ORDER BY m.date DESC, m.id LIMIT ?6)"),
+                            params![account.0, folder, after, before, fts, count],
+                            false,
+                        )?
+                    }
+                }
                 McpMailSelection::Headers => load_messages_with(
                     tx,
                     &format!("WHERE m.id IN (
