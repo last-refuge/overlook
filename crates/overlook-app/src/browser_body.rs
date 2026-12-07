@@ -3,7 +3,7 @@
 use crate::browser_engine::{BrowserEvent, BrowserHandle, TileKey, MAX_DOCUMENT_HEIGHT, MAX_DOCUMENT_WIDTH, TILE_LIMIT};
 use gpui_kit::base::AutoScroll;
 use gpui_kit::base::InteractiveElementExt as _;
-use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::{prelude::*, *};
 use gpui_kit::component::button::Button;
 use std::{
@@ -533,6 +533,7 @@ pub struct BrowserBody {
     has_rendered: bool,
     layout_ready: bool,
     cache_initial_layout: bool,
+    pointer_inside: bool,
     buttons: u32,
     native_scroll: Option<ScrollHandle>,
     auto_scroll: AutoScroll,
@@ -614,6 +615,7 @@ impl BrowserBody {
             has_rendered: finished.is_some(),
             layout_ready: finished.is_some(),
             cache_initial_layout: true,
+            pointer_inside: false,
             buttons: 0,
             native_scroll: None,
             auto_scroll: AutoScroll::default(),
@@ -1430,7 +1432,7 @@ impl Render for BrowserBody {
                 .right_0()
                 .top(px(top))
                 .h(px(BAR_HEIGHT))
-                .child(Scrollbar::horizontal(&self.h_scroll).id("browser-body-hbar").viewport_from_layout())
+                .child(Scrollbar::horizontal(&self.h_scroll).id("browser-body-hbar").mode(if self.pointer_inside { ScrollbarMode::Always } else { ScrollbarMode::Scrolling }).viewport_from_layout())
         });
         let pane = canvas(
             {
@@ -1449,8 +1451,15 @@ impl Render for BrowserBody {
         .inset_0();
         div().w_full().flex_shrink_0().children(warning).child(
             div()
+                .id("browser-body-frame")
                 .relative()
                 .w_full()
+                .when(sideways, |d| {
+                    d.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.pointer_inside = *hovered;
+                        cx.notify();
+                    }))
+                })
                 .child(
                     div()
                         .id("browser-body-hscroll")

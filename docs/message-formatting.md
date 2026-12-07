@@ -25,7 +25,9 @@ left above 65% is clipped. The zoom reported is the one Chromium applied, which 
 email's inline `!important` can override. Below `MIN_ZOOM` (65%) text gets too small, so
 the document stays at 65% and overflows: the native body scrolls sideways (only
 the body, not the header), with a horizontal scrollbar kept at the bottom of the
-visible part of the body rather than the end of the message. Wide documents are
+visible part of the body rather than the end of the message. The scrollbar shows
+while the pointer is over the body, so a mouse user can find it, and fades out once
+the pointer leaves and scrolling stops. Wide documents are
 captured in columns of at most 1024 CSS pixels (or the pane width, if wider),
 keyed by left and top, and only the visible columns are requested, so tile memory
 does not grow with the document's width. The engine never wants more tiles than
