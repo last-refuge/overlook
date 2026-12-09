@@ -12,7 +12,7 @@ pub(crate) enum FolderPromptMode {
     /// A new folder at the top level, or inside `parent`.
     New { parent: Option<Label> },
     Rename { label: Label },
-    NewLabelAndMove { messages: Vec<MessageId> },
+    NewLabelAndMove { messages: Vec<MessageId>, initial_name: String },
 }
 
 pub(crate) struct FolderPrompt {
@@ -48,12 +48,8 @@ impl MailWindow {
     }
 
     pub(crate) fn open_folder_prompt(&mut self, account: AccountId, mode: FolderPromptMode, window: &mut Window, cx: &mut Context<Self>) {
-        let current = match &mode {
-            // The last part of the name: IMAP shows nesting as " / ", Gmail as "/".
-            FolderPromptMode::Rename { label } => label.name.rsplit(" / ").next().and_then(|n| n.rsplit('/').next()).unwrap_or(&label.name).to_owned(),
-            FolderPromptMode::New { .. } | FolderPromptMode::NewLabelAndMove { .. } => String::new(),
-        };
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Folder name").default_value(current));
+        let (placeholder, current) = prompt_input_defaults(&mode);
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(current));
         let enter = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = event {
                 this.submit_folder_prompt(window, cx);
@@ -103,7 +99,7 @@ impl MailWindow {
             FolderPromptMode::NewLabelAndMove { .. } => (None, None),
         };
         let move_messages = match &prompt.mode {
-            FolderPromptMode::NewLabelAndMove { messages } => Some(messages.clone()),
+            FolderPromptMode::NewLabelAndMove { messages, .. } => Some(messages.clone()),
             _ => None,
         };
         // The dialog this request belongs to: it may be closed, and another opened, before
@@ -126,19 +122,39 @@ impl MailWindow {
                 let current = this.folder_prompt.as_ref().is_some_and(|p| p.input.entity_id() == asked);
                 match result {
                     Ok((label, changed)) => {
-                        if renaming.is_some() {
+                        let persisted = if renaming.is_some() {
                             this.record_renamed_folders(&account_id, &changed, cx);
-                        } else if let Err(e) = this.store.upsert_label(&label) {
-                            tracing::warn!("could not record the folder change: {e}");
-                        }
+                            true
+                        } else {
+                            match this.store.upsert_label(&label) {
+                                Ok(()) => true,
+                                Err(e) => {
+                                    tracing::warn!("could not record the folder change: {e}");
+                                    false
+                                }
+                            }
+                        };
                         if current {
                             this.close_folder_prompt(window, cx);
                         }
                         this.after_folder_change(&account_id, window, cx);
                         if let Some(messages) = move_messages {
-                            this.note_recent_move(MailboxView::Label(label.id.clone()));
-                            this.move_to_label_for(account_id, messages, label.id, window, cx);
-                            return;
+                            if persisted && current {
+                                if should_record_recent_move(&this.account.id, &account_id) {
+                                    this.note_recent_move(MailboxView::Label(label.id.clone()));
+                                }
+                                this.move_to_label_for(account_id, messages, label.id, window, cx);
+                                return;
+                            }
+                            if !persisted {
+                                crate::ui::toast(
+                                    window,
+                                    cx,
+                                    crate::notify::Level::Error,
+                                    format!("Created “{}”, but could not save it locally. Sync to finish moving.", label.name),
+                                );
+                                return;
+                            }
                         }
                         let what = if renaming.is_some() { "Renamed to" } else { "Created" };
                         crate::ui::toast(window, cx, crate::notify::Level::Success, format!("{what} “{}”.", label.name));
@@ -601,10 +617,62 @@ impl MailWindow {
     }
 }
 
+/// Initial placeholder and pre-filled text for the folder prompt input.
+fn prompt_input_defaults(mode: &FolderPromptMode) -> (&'static str, String) {
+    match mode {
+        // The last part of the name: IMAP shows nesting as " / ", Gmail as "/".
+        FolderPromptMode::Rename { label } => (
+            "Folder name",
+            label
+                .name
+                .rsplit(" / ")
+                .next()
+                .and_then(|n| n.rsplit('/').next())
+                .unwrap_or(&label.name)
+                .to_owned(),
+        ),
+        FolderPromptMode::New { .. } => ("Folder name", String::new()),
+        FolderPromptMode::NewLabelAndMove { initial_name, .. } => ("Label name", initial_name.clone()),
+    }
+}
+
+/// Recent-move history is keyed per active account, so cross-account All Inboxes moves
+/// must not record another account's label under the active account's history.
+fn should_record_recent_move(active_account: &AccountId, target_account: &AccountId) -> bool {
+    active_account == target_account
+}
+
 /// The last part of a folder name: "Clients" for "Work / Clients".
 fn leaf_name(name: &str) -> &str {
     match overlook_core::sidebar::folder_parent(name) {
         Some(parent) => name[parent.len()..].trim_start_matches(" / ").trim_start_matches('/'),
         None => name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{prompt_input_defaults, should_record_recent_move, FolderPromptMode};
+    use overlook_core::AccountId;
+
+    #[test]
+    fn new_label_and_move_prefills_initial_name_with_label_placeholder() {
+        let mode = FolderPromptMode::NewLabelAndMove {
+            messages: Vec::new(),
+            initial_name: "Receipts".into(),
+        };
+        assert_eq!(prompt_input_defaults(&mode), ("Label name", "Receipts".to_owned()));
+        assert_eq!(
+            prompt_input_defaults(&FolderPromptMode::New { parent: None }),
+            ("Folder name", String::new())
+        );
+    }
+
+    #[test]
+    fn recent_move_only_recorded_for_matching_active_account() {
+        let a = AccountId::from("gmail:one@gmail.com");
+        let b = AccountId::from("gmail:two@gmail.com");
+        assert!(should_record_recent_move(&a, &a));
+        assert!(!should_record_recent_move(&a, &b));
     }
 }

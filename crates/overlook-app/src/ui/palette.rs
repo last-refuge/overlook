@@ -15,7 +15,7 @@ pub(crate) enum PaletteCommand {
     View(MailboxView),
     AllInboxes,
     MoveTo(MailboxView),
-    CreateLabelAndMove { account: AccountId, messages: Vec<MessageId> },
+    CreateLabelAndMove { account: AccountId, messages: Vec<MessageId>, initial_name: String },
     Account(AccountId),
     Settings(SettingsPage),
     AddCalendarSubscription,
@@ -242,14 +242,15 @@ impl MailWindow {
                 self.manages_folders(account)
                     && self.known_account(account).is_some_and(|a| a.provider == ProviderKind::Gmail)
             }) {
+                let trimmed = query.trim().to_owned();
                 let entry = PaletteEntry {
-                    title: "Create label and move…".into(),
+                    title: create_label_entry_title(&trimmed).into(),
                     hint: None,
                     section: None,
                     icon: Some("folder"),
-                    command: PaletteCommand::CreateLabelAndMove { account, messages },
+                    command: PaletteCommand::CreateLabelAndMove { account, messages, initial_name: trimmed },
                 };
-                matches.insert(matches.len().min(PALETTE_ROWS - 1), entry);
+                insert_create_label_entry(&mut matches, &query, entry);
             }
         }
         matches
@@ -308,8 +309,8 @@ impl MailWindow {
                 let drag = ConversationDrag { mail: DraggedMail::Selection, title: String::new(), count: 0 };
                 self.drop_on_view(drag, view, window, cx);
             }
-            PaletteCommand::CreateLabelAndMove { account, messages } => {
-                self.open_folder_prompt(account, super::folder_manage::FolderPromptMode::NewLabelAndMove { messages }, window, cx);
+            PaletteCommand::CreateLabelAndMove { account, messages, initial_name } => {
+                self.open_folder_prompt(account, super::folder_manage::FolderPromptMode::NewLabelAndMove { messages, initial_name }, window, cx);
             }
             PaletteCommand::Account(id) => {
                 if self.is_message_window() {
@@ -425,6 +426,28 @@ impl MailWindow {
 /// How many matches the palette lists.
 const PALETTE_ROWS: usize = 10;
 
+fn create_label_entry_title(query: &str) -> String {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        "Create label and move…".to_owned()
+    } else {
+        format!("Create label “{trimmed}” and move…")
+    }
+}
+
+fn insert_create_label_entry(matches: &mut Vec<PaletteEntry>, query: &str, entry: PaletteEntry) {
+    let trimmed = query.trim();
+    let exact_match = !trimmed.is_empty()
+        && matches
+            .iter()
+            .any(|m| m.title.as_ref().eq_ignore_ascii_case(trimmed));
+    if exact_match && matches.len() >= PALETTE_ROWS {
+        matches.push(entry);
+    } else {
+        matches.insert(matches.len().min(PALETTE_ROWS - 1), entry);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{filter_entries, Module, PaletteCommand, PaletteEntry};
@@ -449,5 +472,39 @@ mod tests {
         assert_eq!(titles(filter_entries(&list, "PROJ")), vec!["Go to Projects", "Move to Projects"]);
         assert_eq!(filter_entries(&list, "").len(), 5);
         assert!(filter_entries(&list, "zzz").is_empty());
+    }
+
+    #[test]
+    fn create_label_entry_prefills_title_and_keeps_exact_match_visible() {
+        assert_eq!(super::create_label_entry_title(""), "Create label and move…");
+        assert_eq!(super::create_label_entry_title("  Receipts  "), "Create label “Receipts” and move…");
+
+        let make_create = |q: &str| PaletteEntry {
+            title: SharedString::from(super::create_label_entry_title(q)),
+            hint: None,
+            section: None,
+            icon: None,
+            command: PaletteCommand::CreateLabelAndMove {
+                account: overlook_core::AccountId::from("gmail:a@example.com"),
+                messages: Vec::new(),
+                initial_name: q.trim().to_owned(),
+            },
+        };
+
+        // When no matching labels exist, the create option sits at index 0.
+        let mut empty = Vec::new();
+        super::insert_create_label_entry(&mut empty, "Receipts", make_create("Receipts"));
+        assert_eq!(titles(empty), vec!["Create label “Receipts” and move…"]);
+
+        // When >= 10 entries match without an exact label hit, it sits in the visible 10th slot.
+        let mut non_exact = entries(&["F0", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10"]);
+        super::insert_create_label_entry(&mut non_exact, "Tax", make_create("Tax"));
+        assert_eq!(non_exact[9].title.as_ref(), "Create label “Tax” and move…");
+
+        // When >= 10 entries include an exact match, existing matches keep priority in the top 10.
+        let mut exact = entries(&["Work", "Work 1", "Work 2", "Work 3", "Work 4", "Work 5", "Work 6", "Work 7", "Work 8", "Work 9"]);
+        super::insert_create_label_entry(&mut exact, "work", make_create("work"));
+        assert_eq!(exact[9].title.as_ref(), "Work 9");
+        assert_eq!(exact[10].title.as_ref(), "Create label “work” and move…");
     }
 }
