@@ -41,15 +41,28 @@ pub fn within_size_limit(raw_bytes: u64) -> bool {
 /// The fixed wording when attachments would exceed the limit.
 pub const TOO_LARGE: &str = "Attachments can total at most about 18 MB per message (25 MB once encoded for mail).";
 
+fn is_stripped_filename_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+        )
+}
+
+fn normalized_extension_target(filename: &str) -> String {
+    let last = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    let cleaned: String = last.chars().filter(|&c| !is_stripped_filename_char(c)).collect();
+    cleaned
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_ascii_lowercase()
+}
+
 /// Cleans a user-supplied file name before it is stored or sent: only the final path
 /// component, no control or bidirectional-override characters (which can disguise
 /// `photo<U+202E>gpj.exe` as `photoexe.jpg`), no leading dots, at most 180 characters.
 pub fn sanitize_filename(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let cleaned: String = last
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
-        .collect();
+    let cleaned: String = last.chars().filter(|&c| !is_stripped_filename_char(c)).collect();
     let trimmed = cleaned.trim().trim_start_matches('.').trim();
     let mut out: String = trimmed.chars().take(180).collect();
     if out.is_empty() {
@@ -102,10 +115,10 @@ pub fn check_outgoing_file(filename: &str, path: &std::path::Path) -> Result<Res
 }
 
 /// The blocked extension of a name, lowercased, if any. Checks every dotted suffix so
-/// `report.pdf.exe` and `setup.EXE` are caught, and ignores trailing dots and spaces that
-/// some systems strip.
+/// `report.pdf.exe` and `setup.EXE` are caught, and strips control/bidi/BOM characters
+/// plus trailing dots and spaces before classifying.
 pub fn blocked_extension(filename: &str) -> Option<String> {
-    let name = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    let name = normalized_extension_target(filename);
     let extension = name.rsplit_once('.')?.1;
     BLOCKED_EXTENSIONS.contains(&extension).then(|| extension.to_owned())
 }
@@ -133,11 +146,9 @@ pub enum Risk {
 /// Classifies a filename by its extension, with the same spoof handling as
 /// [`blocked_extension`].
 pub fn risk(filename: &str) -> Risk {
-    if blocked_extension(filename).is_some() {
-        return Risk::Dangerous;
-    }
-    let name = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    let name = normalized_extension_target(filename);
     match name.rsplit_once('.') {
+        Some((_, ext)) if BLOCKED_EXTENSIONS.contains(&ext) => Risk::Dangerous,
         Some((_, ext)) if CAUTION_EXTENSIONS.contains(&ext) => Risk::Caution,
         _ => Risk::Safe,
     }
@@ -165,7 +176,7 @@ pub fn is_executable_content(content: &[u8]) -> bool {
 /// Entry names of a supported archive, one level deep. Anything unreadable yields no
 /// names: the archive's own name and content checks still apply.
 fn archive_entries(filename: &str, content: &[u8]) -> Vec<String> {
-    let name = filename.to_ascii_lowercase();
+    let name = normalized_extension_target(filename);
     if content.starts_with(b"PK\x03\x04") || content.starts_with(b"PK\x05\x06") {
         return zip_entries(content);
     }
@@ -182,6 +193,8 @@ fn archive_entries(filename: &str, content: &[u8]) -> Vec<String> {
 
 const MAX_INFLATED_TAR: u64 = 256 * 1024 * 1024;
 const MAX_TAR_ENTRIES: usize = 65_536;
+const MAX_TAR_HEADERS: usize = MAX_TAR_ENTRIES * 4;
+const MAX_TAR_META_BYTES: u64 = 1024 * 1024;
 
 /// File names from a zip's central directory. No entry is decompressed.
 fn zip_entries(content: &[u8]) -> Vec<String> {
@@ -204,8 +217,43 @@ fn zip_entries(content: &[u8]) -> Vec<String> {
     names
 }
 
-/// File names from a tar stream's headers (ustar prefix included), skipping entry
-/// payloads directly to `io::sink()` rather than buffering the inflated stream.
+/// Parses the `path=` attribute out of a PAX extended header payload (`<len> <key>=<value>\n`).
+fn parse_pax_path(data: &[u8]) -> Option<String> {
+    let mut pos = 0;
+    let mut found = None;
+    while pos < data.len() {
+        let rest = &data[pos..];
+        let sp = rest.iter().position(|&b| b == b' ')?;
+        let Ok(len_str) = std::str::from_utf8(&rest[..sp]) else {
+            break;
+        };
+        let Ok(rec_len) = len_str.parse::<usize>() else {
+            break;
+        };
+        if rec_len < sp + 2 || pos.checked_add(rec_len).is_none_or(|end| end > data.len()) {
+            break;
+        }
+        let record = &rest[sp + 1..rec_len];
+        let record = record.strip_suffix(b"\n").unwrap_or(record);
+        if let Some(val) = record.strip_prefix(b"path=") {
+            found = Some(String::from_utf8_lossy(val).into_owned());
+        }
+        pos += rec_len;
+    }
+    found
+}
+
+fn skip_bytes<R: Read>(reader: &mut R, count: u64) -> bool {
+    if count == 0 {
+        return true;
+    }
+    let mut limited = reader.by_ref().take(count);
+    matches!(std::io::copy(&mut limited, &mut std::io::sink()), Ok(n) if n == count)
+}
+
+/// File names from a tar stream's headers (ustar prefix, GNU LongLink `L`, and PAX `x`/`g`
+/// extended path headers included), skipping entry payloads directly to `io::sink()` rather
+/// than buffering the inflated stream.
 fn tar_entries_from_reader<R: Read>(mut reader: R) -> Vec<String> {
     let field = |header: &[u8], range: std::ops::Range<usize>| {
         let raw = &header[range];
@@ -213,24 +261,71 @@ fn tar_entries_from_reader<R: Read>(mut reader: R) -> Vec<String> {
     };
     let mut names = Vec::new();
     let mut header = [0u8; 512];
-    while names.len() < MAX_TAR_ENTRIES {
+    let mut pending_long_name: Option<String> = None;
+    let mut pending_pax_path: Option<String> = None;
+    let mut global_pax_path: Option<String> = None;
+    let mut headers_seen = 0usize;
+    while names.len() < MAX_TAR_ENTRIES && headers_seen < MAX_TAR_HEADERS {
         if reader.read_exact(&mut header).is_err() {
             break;
         }
         if header.iter().all(|&b| b == 0) {
             break;
         }
-        let name = field(&header, 0..100);
-        let prefix = if &header[257..262] == b"ustar" { field(&header, 345..500) } else { String::new() };
-        names.push(if prefix.is_empty() { name } else { format!("{prefix}/{name}") });
+        headers_seen += 1;
+        let typeflag = header[156];
         let size = u64::from_str_radix(field(&header, 124..136).trim(), 8).unwrap_or(0);
         let skip = size.div_ceil(512).saturating_mul(512);
-        if skip > 0 {
-            let mut limited = reader.by_ref().take(skip);
-            match std::io::copy(&mut limited, &mut std::io::sink()) {
-                Ok(n) if n == skip => {}
-                _ => break,
+
+        if matches!(typeflag, b'L' | b'K' | b'x' | b'X' | b'g') {
+            if matches!(typeflag, b'L' | b'x' | b'X' | b'g') && size > 0 && size <= MAX_TAR_META_BYTES {
+                let mut meta = vec![0u8; size as usize];
+                if reader.read_exact(&mut meta).is_err() {
+                    break;
+                }
+                if !skip_bytes(&mut reader, skip - size) {
+                    break;
+                }
+                match typeflag {
+                    b'L' => {
+                        let end = meta.iter().position(|&b| b == 0).unwrap_or(meta.len());
+                        let long_name = String::from_utf8_lossy(&meta[..end]).into_owned();
+                        if !long_name.is_empty() {
+                            pending_long_name = Some(long_name);
+                        }
+                    }
+                    b'x' | b'X' => {
+                        if let Some(path) = parse_pax_path(&meta).filter(|p| !p.is_empty()) {
+                            pending_pax_path = Some(path);
+                        }
+                    }
+                    b'g' => {
+                        if let Some(path) = parse_pax_path(&meta) {
+                            global_pax_path = (!path.is_empty()).then_some(path);
+                        }
+                    }
+                    _ => {}
+                }
+            } else if !skip_bytes(&mut reader, skip) {
+                break;
             }
+            continue;
+        }
+
+        let pax_name = pending_pax_path.take();
+        let gnu_name = pending_long_name.take();
+        let entry_name = pax_name
+            .or(gnu_name)
+            .or_else(|| global_pax_path.clone())
+            .unwrap_or_else(|| {
+                let name = field(&header, 0..100);
+                let prefix = if &header[257..262] == b"ustar" { field(&header, 345..500) } else { String::new() };
+                if prefix.is_empty() { name } else { format!("{prefix}/{name}") }
+            });
+        names.push(entry_name);
+
+        if !skip_bytes(&mut reader, skip) {
+            break;
         }
     }
     names
@@ -449,5 +544,105 @@ mod tests {
     fn refusal_wording_is_fixed() {
         assert!(Refusal::ExecutableContent.to_string().starts_with("Overlook doesn’t send"));
         assert_eq!(Refusal::BlockedType { extension: "exe".into() }.to_string(), "Overlook doesn’t send .exe files, because they can run programs and most mail services block them.");
+    }
+
+    fn tar_entry(name: &[u8], typeflag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut header = [0u8; 512];
+        let copy_len = name.len().min(100);
+        header[..copy_len].copy_from_slice(&name[..copy_len]);
+        let size_oct = format!("{:011o}", payload.len());
+        header[124..135].copy_from_slice(size_oct.as_bytes());
+        header[156] = typeflag;
+        header[257..262].copy_from_slice(b"ustar");
+        out.extend_from_slice(&header);
+        out.extend_from_slice(payload);
+        let rem = payload.len() % 512;
+        if rem != 0 {
+            out.extend_from_slice(&vec![0u8; 512 - rem]);
+        }
+        out
+    }
+
+    #[test]
+    fn blocked_extension_and_risk_strip_control_bom_and_bidi_chars() {
+        for disguised in [
+            "invoice.exe\u{202e}",
+            "invoice.ex\u{feff}e",
+            "script.ps1\u{0007}",
+            "payload\u{202e}.exe\u{200f} ",
+            &format!("{}.exe", "a".repeat(200)),
+        ] {
+            assert!(blocked_extension(disguised).is_some(), "{disguised:?}");
+            assert_eq!(risk(disguised), Risk::Dangerous, "{disguised:?}");
+        }
+        assert_eq!(risk("invoice.html\u{202e}\u{feff}"), Risk::Caution);
+        assert_eq!(risk("report.pdf\u{202e}\u{0000}"), Risk::Safe);
+    }
+
+    #[test]
+    fn tar_longlink_and_pax_headers_enforce_blocked_extensions_over_100_bytes() {
+        let long_dir = "very_long_directory_prefix_".repeat(5); // > 100 bytes
+        let long_exe = format!("{long_dir}payload.exe");
+        let long_sh = format!("{long_dir}install.sh");
+        let long_safe = format!("{long_dir}report.exe.pdf");
+
+        // 1. GNU LongLink ('L') in .tar
+        let mut gnu_tar = Vec::new();
+        let mut long_payload = long_exe.as_bytes().to_vec();
+        long_payload.push(0);
+        gnu_tar.extend_from_slice(&tar_entry(b"././@LongLink", b'L', &long_payload));
+        gnu_tar.extend_from_slice(&tar_entry(&long_exe.as_bytes()[..100], b'0', b"hi"));
+        gnu_tar.extend_from_slice(&[0u8; 1024]);
+        assert_eq!(
+            check_outgoing("long.tar", &gnu_tar),
+            Err(Refusal::BlockedInArchive { entry: long_exe.clone() })
+        );
+
+        let pax_record = |path: &str| {
+            let body = format!(" path={path}\n");
+            let mut len = body.len() + 1;
+            while len != body.len() + len.to_string().len() {
+                len = body.len() + len.to_string().len();
+            }
+            format!("{len}{body}")
+        };
+
+        // 2. PAX per-file ('x') in .tar.gz
+        let pax_rec = pax_record(&long_sh);
+        let mut pax_tar = Vec::new();
+        pax_tar.extend_from_slice(&tar_entry(b"PaxHeader/file", b'x', pax_rec.as_bytes()));
+        pax_tar.extend_from_slice(&tar_entry(&long_sh.as_bytes()[..100], b'0', b"hi"));
+        pax_tar.extend_from_slice(&[0u8; 1024]);
+        let mut gz = Vec::new();
+        {
+            use std::io::Write;
+            let mut encoder = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::fast());
+            encoder.write_all(&pax_tar).unwrap();
+            encoder.finish().unwrap();
+        }
+        assert_eq!(
+            check_outgoing("pax.tar.gz", &gz),
+            Err(Refusal::BlockedInArchive { entry: long_sh })
+        );
+
+        // 3. Safe >100-byte path whose truncated 100-byte ustar prefix would look like .exe
+        let safe_prefix = format!("{}{}", "a".repeat(96 - 4), ".exe.pdf");
+        assert_eq!(&safe_prefix.as_bytes()[..96], format!("{}.exe", "a".repeat(92)).as_bytes());
+        let mut safe_long_payload = safe_prefix.as_bytes().to_vec();
+        safe_long_payload.push(0);
+        let mut safe_tar = Vec::new();
+        safe_tar.extend_from_slice(&tar_entry(b"././@LongLink", b'L', &safe_long_payload));
+        safe_tar.extend_from_slice(&tar_entry(&safe_prefix.as_bytes()[..96], b'0', b"ok"));
+        safe_tar.extend_from_slice(&[0u8; 1024]);
+        assert_eq!(check_outgoing("safe.tar", &safe_tar), Ok("application/x-tar"));
+
+        // 4. Global PAX ('g') path header
+        let g_rec = pax_record(&long_safe);
+        let mut g_tar = Vec::new();
+        g_tar.extend_from_slice(&tar_entry(b"pax_global_header", b'g', g_rec.as_bytes()));
+        g_tar.extend_from_slice(&tar_entry(b"ignored", b'0', b"ok"));
+        g_tar.extend_from_slice(&[0u8; 1024]);
+        assert_eq!(check_outgoing("global.tar", &g_tar), Ok("application/x-tar"));
     }
 }

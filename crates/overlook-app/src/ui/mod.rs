@@ -24,6 +24,7 @@ mod list;
 mod list_menu;
 #[cfg(target_os = "macos")]
 mod macos_menu;
+mod search;
 mod settings;
 mod shortcuts;
 mod signature;
@@ -48,7 +49,7 @@ use crate::SETTING_APPEARANCE;
 pub use account_setup::{AccountSetup, SetupMode};
 pub use calendar::{CalView, Module, NewEvent};
 pub use composer::Composer;
-pub(crate) use composer_window::WindowSetup;
+pub(crate) use composer_window::{WeakWindowOwner, WindowSetup};
 pub(crate) use reminders::ReminderWindow;
 pub use settings::{SettingsPage, SettingsState};
 pub(crate) use shortcuts::{apply_keybindings as apply_shortcuts, current_shortcuts, KeyboardSettingsState};
@@ -91,6 +92,7 @@ actions!(
         SwitchToMail,
         SwitchToCalendar,
         SwitchToContacts,
+        ToggleSidebar,
         CalendarPrevious,
         CalendarNext,
         CalendarToday,
@@ -667,6 +669,35 @@ const MAX_REMOTE_ALLOWED: usize = 512;
 /// Set once the first main window has opened; a later one is the window coming back.
 static MAIN_WINDOW_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether each module's left navigation sidebar is collapsed; persisted independently per module.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct SidebarCollapsed {
+    pub mail: bool,
+    pub calendar: bool,
+    pub contacts: bool,
+}
+
+impl SidebarCollapsed {
+    pub(super) fn is_collapsed(self, module: Module) -> bool {
+        match module {
+            Module::Mail => self.mail,
+            Module::Calendar => self.calendar,
+            Module::Contacts => self.contacts,
+        }
+    }
+
+    pub(super) fn toggle(&mut self, module: Module) -> bool {
+        let slot = match module {
+            Module::Mail => &mut self.mail,
+            Module::Calendar => &mut self.calendar,
+            Module::Contacts => &mut self.contacts,
+        };
+        *slot = !*slot;
+        *slot
+    }
+}
+
 pub struct MailWindow {
     focus_handle: FocusHandle,
     list_focus: FocusHandle,
@@ -721,6 +752,7 @@ pub struct MailWindow {
     unread_selection: Option<ConversationRef>,
     search_input: Entity<InputState>,
     search_query: String,
+    search_autocomplete: search::SearchAutocompleteState,
     search_coverage: String,
     /// Cached local search coverage sentence for the active query.
     local_search_coverage: String,
@@ -809,19 +841,20 @@ pub struct MailWindow {
     thread_history_pending: bool,
     live_browser_messages: std::cell::RefCell<HashSet<String>>,
     expanded: BTreeSet<MessageId>,
+    header_expanded: BTreeSet<MessageId>,
     remote_allowed: BTreeSet<MessageId>,
     remote_allowed_order: VecDeque<MessageId>,
     /// Attachment ids confirmed present on disk for the open thread.
     downloaded_attachments: HashSet<AttachmentId>,
     attachment_presence_gen: u64,
     /// Cached plain-text HTML per message in the open thread.
-    plain_text_html_cache: std::cell::RefCell<HashMap<MessageId, (u64, SharedString)>>,
+    plain_text_html_cache: std::cell::RefCell<HashMap<MessageId, reader::NativeText>>,
+    plain_text_converting: std::cell::RefCell<HashMap<MessageId, u64>>,
+    browser_retry_missed: bool,
     /// The message whose sender's contact card is open.
     /// The name whose card is pinned under a message header: the message and the lower-cased
     /// address.
     pub(crate) contact_card: Option<(MessageId, String)>,
-    /// Messages whose recipient list is shown in full rather than as "+N more".
-    recipients_expanded: BTreeSet<MessageId>,
     /// Lower-cased address → position in `contacts`.
     contact_index: HashMap<String, usize>,
     /// Contacts loaded in the background from other accounts, cached per account so syncing
@@ -863,14 +896,14 @@ pub struct MailWindow {
     pub(crate) preparing_docs: std::cell::RefCell<HashMap<String, reader::PreparedDocKey>>,
     composer: Option<Composer>,
     /// Set in a pop-out composer window: the main window it belongs to.
-    composer_owner: Option<composer_window::WindowOwner>,
+    composer_owner: Option<composer_window::WeakWindowOwner>,
     detached_composers: HashMap<DraftId, composer_window::DetachedComposer>,
     /// Set in a folder window ("Open in New Window"): the main window it belongs to.
-    folder_owner: Option<composer_window::WindowOwner>,
+    folder_owner: Option<composer_window::WeakWindowOwner>,
     /// In the main window: the folder windows opened from it.
     folder_windows: Vec<folder_window::FolderWindow>,
     /// Set in a standalone message window: the main window it belongs to.
-    message_owner: Option<composer_window::WindowOwner>,
+    message_owner: Option<composer_window::WeakWindowOwner>,
     /// In the main window: the standalone message windows opened from it.
     message_windows: Vec<email_modal::MessageWindow>,
     /// The New/Rename folder dialog, when open.
@@ -978,6 +1011,7 @@ pub struct MailWindow {
     mark_read_generation: u64,
     last_sync_tick: i64,
     sidebar_width: f32,
+    sidebar_collapsed: SidebarCollapsed,
     list_width: f32,
     list_height: f32,
     pane_save_task: Option<Task<()>>,
@@ -1015,9 +1049,9 @@ impl MailWindow {
         let reminder_service = matches!(setup, WindowSetup::ReminderService(_));
         let (appearance, composer_owner, folder_owner, message_owner, shared_providers, folder, message_view) = match setup {
             WindowSetup::Mail(appearance) | WindowSetup::ReminderService(appearance) => (appearance, None, None, None, None, None, None),
-            WindowSetup::Composer { appearance, owner, providers } => (appearance, Some(owner), None, None, Some(providers), None, None),
-            WindowSetup::Folder { appearance, owner, providers, account, view } => (appearance, None, Some(owner), None, Some(providers), Some((account, view)), None),
-            WindowSetup::Message { appearance, owner, providers, account, view } => (appearance, None, None, Some(owner), Some(providers), None, Some((account, view))),
+            WindowSetup::Composer { appearance, owner, providers } => (appearance, Some(owner.downgrade()), None, None, Some(providers), None, None),
+            WindowSetup::Folder { appearance, owner, providers, account, view } => (appearance, None, Some(owner.downgrade()), None, Some(providers), Some((account, view)), None),
+            WindowSetup::Message { appearance, owner, providers, account, view } => (appearance, None, None, Some(owner.downgrade()), Some(providers), None, Some((account, view))),
         };
         #[cfg(target_os = "macos")]
         if !reminder_service {
@@ -1059,7 +1093,7 @@ impl MailWindow {
             providers.insert(offline.id.clone(), providers::offline_providers());
         }
         if !detached { cx.set_global(AppearanceGlobal(appearance)); }
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search mail"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search mail (to:, from:, subject:, has:…)"));
         let contact_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search contacts"));
         let mut subs = Vec::new();
         tracing::debug!("startup: accounts loaded after {} ms", crate::since_start_ms());
@@ -1078,12 +1112,40 @@ impl MailWindow {
             }
         }));
         subs.push(cx.subscribe_in(&search_input, window, |this, state, event: &InputEvent, window, cx| match event {
+            InputEvent::Focus => {
+                this.search_autocomplete.open = true;
+                this.search_autocomplete.snapshot_value.clear();
+                this.refresh_search_suggestions(window, cx);
+            }
+            InputEvent::Blur => this.close_search_autocomplete(cx),
             InputEvent::Change => {
                 let value = state.read(cx).value().to_string();
+                if !search::should_apply_search_input_change(&this.search_query, &value) {
+                    return;
+                }
+                this.search_autocomplete.open = true;
                 this.set_search(value, window, cx);
+                this.refresh_search_suggestions(window, cx);
             }
-            InputEvent::PressEnter { .. } => this.list_focus.focus(window, cx),
-            _ => {}
+            InputEvent::AcceptSuggestion => {
+                this.accept_search_suggestion(None, window, cx);
+            }
+            InputEvent::PressEnter { .. } => {
+                if this.search_autocomplete.open
+                    && this.search_autocomplete.user_navigated
+                    && !this.search_autocomplete.suggestions.is_empty()
+                {
+                    this.accept_search_suggestion(None, window, cx);
+                } else {
+                    this.close_search_autocomplete(cx);
+                    this.list_focus.focus(window, cx);
+                }
+            }
+        }));
+        subs.push(cx.observe_in(&search_input, window, |this, state, window, cx| {
+            if this.search_autocomplete.open && state.read(cx).focus_handle(cx).is_focused(window) {
+                this.refresh_search_suggestions(window, cx);
+            }
         }));
         subs.push(window.observe_window_appearance(|window, cx| {
             let pref = cx.global::<AppearanceGlobal>().0;
@@ -1094,6 +1156,11 @@ impl MailWindow {
         let reading_pane = store.setting::<ReadingPane>("reading_pane").ok().flatten().unwrap_or_default();
         let toolbar_layouts = store.setting::<overlook_core::toolbar::ToolbarLayouts>("toolbar.layouts").ok().flatten().unwrap_or_default();
         let sidebar_width = store.setting::<f32>("panes.sidebar").ok().flatten().unwrap_or(232.);
+        let sidebar_collapsed = store
+            .setting::<SidebarCollapsed>("panes.sidebar_collapsed")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         let collapsed_sections: HashSet<String> = store.setting::<Vec<String>>("sidebar.collapsed").ok().flatten().unwrap_or_default().into_iter().collect();
         let focused_enabled = store.setting::<bool>("focused_inbox").ok().flatten().unwrap_or(true);
         let prefs: Prefs = store.setting::<Prefs>("prefs").ok().flatten().unwrap_or_default();
@@ -1155,6 +1222,7 @@ impl MailWindow {
             unread_selection: None,
             search_input,
             search_query: String::new(),
+            search_autocomplete: search::SearchAutocompleteState::default(),
             search_coverage: String::new(),
             local_search_coverage: String::new(),
             local_search_hits: None,
@@ -1207,14 +1275,16 @@ impl MailWindow {
             thread_history_pending: false,
             live_browser_messages: Default::default(),
             expanded: BTreeSet::new(),
+            header_expanded: BTreeSet::new(),
             remote_allowed: BTreeSet::new(),
             remote_allowed_order: VecDeque::new(),
             downloaded_attachments: HashSet::new(),
             attachment_presence_gen: 0,
             plain_text_html_cache: std::cell::RefCell::new(HashMap::new()),
+            plain_text_converting: std::cell::RefCell::new(HashMap::new()),
+            browser_retry_missed: false,
             quick_look: None,
             contact_card: None,
-            recipients_expanded: BTreeSet::new(),
             contact_index: HashMap::new(),
             other_contacts_by_account: HashMap::new(),
             other_contacts: Vec::new(),
@@ -1330,6 +1400,7 @@ impl MailWindow {
             mark_read_generation: 0,
             last_sync_tick: now(),
             sidebar_width,
+            sidebar_collapsed,
             list_width,
             list_height,
             pane_save_task: None,
@@ -1402,7 +1473,23 @@ impl MailWindow {
         .detach();
         // Keep a Chromium started so the first message opens without its launch (paused while
         // hidden: see `browser_engine::set_prewarm`).
+        crate::browser_engine::set_plain_text_only(this.prefs.prefer_plain_text);
         crate::browser_engine::prewarm();
+        cx.spawn(async move |this, cx| loop {
+            let found = cx.background_spawn(async { crate::browser_engine::detect_browser() }).await;
+            if this.update(cx, |this, cx| {
+                if found { this.browser_retry_missed = false; }
+                cx.notify();
+            }).is_err() {
+                break;
+            }
+            loop {
+                cx.background_executor().timer(Duration::from_secs(30)).await;
+                if this.upgrade().is_none() { return; }
+                if !crate::browser_engine::browser_available() { break; }
+            }
+        })
+        .detach();
         this.refresh_other_contacts(cx);
         // A fresh process has not reached any provider yet: say so until a probe succeeds.
         for a in this.accounts.clone().into_iter().filter(|_| first_start) {
@@ -1698,13 +1785,14 @@ impl MailWindow {
                 self.switch_account(back.id, window, cx);
             }
         }
-        if !self.all_inboxes || !self.search_query.trim().is_empty() {
+        if !self.all_inboxes || self.has_active_search() {
             self.unread_selection = None;
         }
         if !self.search_query.is_empty() {
             self.search_query.clear();
             self.local_search_hits = None;
             self.local_search_coverage.clear();
+            self.close_search_autocomplete(cx);
             let input = self.search_input.clone();
             input.update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -1731,6 +1819,7 @@ impl MailWindow {
             self.set_selected(self.conversations.first().map(ConversationRef::of));
             self.marked.clear();
             self.expanded.clear();
+            self.header_expanded.clear();
             self.load_thread(cx);
             self.fetch_conversation_extras(window, cx);
         }
@@ -1774,9 +1863,16 @@ impl MailWindow {
                     return;
                 }
                 if let Ok(index) = index {
-                    this.cache_other_index(acct, index);
+                    this.cache_other_index(acct.clone(), index);
                     if this.all_inboxes_active() {
                         this.refresh_mail();
+                        cx.notify();
+                    }
+                    // The open conversation is this account's (All Inboxes): show what the
+                    // sync brought, so the reader and Reply don't keep the old messages.
+                    let open = this.selected.clone().filter(|sel| sel.account_id == acct);
+                    if open.is_some_and(|sel| !this.message_ids_in(&sel).is_empty()) {
+                        this.load_thread(cx);
                         cx.notify();
                     }
                 }
@@ -2010,10 +2106,12 @@ impl MailWindow {
         self.outbox_preview = None;
         self.thread.clear();
         self.expanded.clear();
+        self.header_expanded.clear();
         self.local_search_hits = None;
         self.local_search_coverage.clear();
         if !self.search_query.is_empty() {
             self.search_query.clear();
+            self.close_search_autocomplete(cx);
             let input = self.search_input.clone();
             input.update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -2209,6 +2307,7 @@ impl MailWindow {
         self.outbox_selected = None;
         self.thread.clear();
         self.expanded.clear();
+        self.header_expanded.clear();
         self.mail_index = MailIndex::default();
         self.mail_index_account = None;
         self.reload(cx);
@@ -2676,7 +2775,7 @@ impl MailWindow {
         let owner = self.account.email.clone();
         self.labels = self.mail_index.labels().to_vec();
         let focus = self.inbox_focus();
-        let searching = !self.search_query.trim().is_empty();
+        let searching = self.has_active_search();
         self.conversations = if searching {
             self.search_results()
         } else if self.all_inboxes_active() {
@@ -3057,6 +3156,7 @@ impl MailWindow {
             self.set_selected(self.conversations.first().map(ConversationRef::of));
             self.marked.clear();
             self.expanded.clear();
+            self.header_expanded.clear();
             self.load_thread(cx);
         }
         self.list_focus.focus(window, cx);
@@ -3580,7 +3680,7 @@ impl MailWindow {
     // ------------------------------------------------------------ navigation
 
     fn select_view(&mut self, view: MailboxView, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view != view || self.all_inboxes || !self.search_query.trim().is_empty() {
+        if self.view != view || self.all_inboxes || self.has_active_search() {
             self.unread_selection = None;
         }
         self.all_inboxes = false;
@@ -3588,6 +3688,7 @@ impl MailWindow {
             self.search_query.clear();
             self.local_search_hits = None;
             self.local_search_coverage.clear();
+            self.close_search_autocomplete(cx);
             let input = self.search_input.clone();
             input.update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -3609,11 +3710,16 @@ impl MailWindow {
             self.set_selected(self.conversations.first().map(ConversationRef::of));
             self.marked.clear();
             self.expanded.clear();
+            self.header_expanded.clear();
             self.load_thread(cx);
             self.fetch_conversation_extras(window, cx);
         }
         self.list_focus.focus(window, cx);
         cx.notify();
+    }
+
+    pub(super) fn has_active_search(&self) -> bool {
+        !overlook_core::search::parse_query(&self.search_query).is_empty()
     }
 
     fn set_filter(&mut self, filter: ListFilter, window: &mut Window, cx: &mut Context<Self>) {
@@ -3634,7 +3740,7 @@ impl MailWindow {
         self.search_query = query;
         self.search_generation += 1;
         self.online_search = OnlineSearch::Idle;
-        if self.search_query.trim().is_empty() {
+        if !self.has_active_search() {
             self.local_search_hits = None;
             self.local_search_coverage.clear();
             self.refresh_mail();
@@ -3686,7 +3792,7 @@ impl MailWindow {
                 this.local_search_hits = Some((generation, hits));
                 this.local_search_coverage = coverage;
                 this.refresh_mail();
-                if !this.search_query.is_empty() && this.selected_summary().is_none() {
+                if this.has_active_search() && this.selected_summary().is_none() {
                     this.set_selected(this.conversations.first().map(ConversationRef::of));
                     this.marked.clear();
                     this.load_thread(cx);
@@ -3720,7 +3826,7 @@ impl MailWindow {
             return;
         }
         let query = self.search_query.trim().to_owned();
-        if query.chars().count() < 2 {
+        if query.chars().count() < 2 || !self.has_active_search() {
             return;
         }
         let generation = self.search_generation;
@@ -3813,6 +3919,7 @@ impl MailWindow {
         }
         self.outbox_selected = None;
         self.expanded.clear();
+        self.header_expanded.clear();
         self.reader_scroll.set_offset(point(px(0.), px(0.)));
         self.set_selected(id);
         self.marked.clear();
@@ -3866,7 +3973,7 @@ impl MailWindow {
     fn schedule_prerender(&mut self, cx: &mut Context<Self>) {
         self.prerender = None;
         let Some(size) = crate::browser_body::reader_size() else { return };
-        if self.prefs.remote_images == RemoteImages::Allow {
+        if self.prefs.remote_images == RemoteImages::Allow || self.reading_plain_text() {
             return;
         }
         let Some(i) = self.selected.as_ref().and_then(|sel| self.conversations.iter().position(|c| ConversationRef::of(c) == *sel)) else { return };
@@ -3938,7 +4045,7 @@ impl MailWindow {
                             cache.pop_front();
                         }
                         drop(cache);
-                        if crate::browser_body::is_rendered(&html, false, appearance.dark_paper(), size) {
+                        if this.reading_plain_text() || crate::browser_body::is_rendered(&html, false, appearance.dark_paper(), size) {
                             return None;
                         }
                         Some(crate::browser_body::prerender(html, false, appearance.dark_paper(), size, cx))
@@ -4056,7 +4163,7 @@ impl MailWindow {
         let acct = self.account.id.clone();
         let other_accounts: Vec<AccountId> = accounts.iter().filter(|a| *a != &acct).cloned().collect();
         let window_handle = window.window_handle();
-        let owner = self.window_owner();
+        let is_detached = self.is_detached();
         cx.spawn(async move |this, cx| {
             let (errors, index, count, other_indexes) = cx
                 .background_spawn({
@@ -4117,7 +4224,7 @@ impl MailWindow {
                             }
                         }
                         // Show the change in the other windows now rather than after the sync.
-                        if this.window_owner().is_some() {
+                        if this.is_detached() {
                             this.notify_owner(cx);
                         } else {
                             this.reload_folder_windows(accounts.clone(), cx);
@@ -4147,15 +4254,26 @@ impl MailWindow {
                         tracing::warn!("could not save queued change after window close: {e}");
                     }
                 }
-                if let Some(owner) = owner {
+                if is_detached {
                     let _ = cx.update(|cx| {
-                        owner.parent.update(cx, |main, cx| {
-                            main.mark_counts_stale(accounts.iter().cloned());
-                            main.reload(cx);
-                            main.reload_folder_windows(accounts.iter().cloned(), cx);
-                        });
-                        let _ = owner.window.update(cx, |_, window, cx| {
-                            owner.parent.update(cx, |main, cx| {
+                        if let Some((parent, window)) = crate::lifecycle::live_main(cx) {
+                            parent.update(cx, |main, cx| {
+                                main.mark_counts_stale(accounts.iter().cloned());
+                                main.reload(cx);
+                                main.reload_folder_windows(accounts.iter().cloned(), cx);
+                            });
+                            let _ = window.update(cx, |_, window, cx| {
+                                parent.update(cx, |main, cx| {
+                                    for acct in sync_accounts.iter().cloned() {
+                                        main.next_retry.remove(&acct);
+                                        if main.connected(&acct) {
+                                            main.sync_account(acct, window, cx);
+                                        }
+                                    }
+                                });
+                            });
+                        } else {
+                            crate::lifecycle::with_sync_owner(cx, |main, window, cx| {
                                 for acct in sync_accounts.iter().cloned() {
                                     main.next_retry.remove(&acct);
                                     if main.connected(&acct) {
@@ -4163,7 +4281,7 @@ impl MailWindow {
                                     }
                                 }
                             });
-                        });
+                        }
                     });
                 }
             }
@@ -4268,6 +4386,7 @@ impl MailWindow {
         }
         self.outbox_selected = None;
         self.expanded.clear();
+        self.header_expanded.clear();
         self.reader_scroll.set_offset(point(px(0.), px(0.)));
         self.set_selected(id);
         if !keep_marked {
@@ -4503,7 +4622,8 @@ impl MailWindow {
             return self.move_offline(ids, label_id, window, cx);
         }
         let labels = self.labels_for_account(&account);
-        let name = labels.iter().find(|l| l.id == label_id).map(|l| l.name.clone()).unwrap_or_default();
+        // Another account's label would fail while the Archive below went through.
+        let Some(name) = labels.iter().find(|l| l.id == label_id).map(|l| l.name.clone()) else { return };
         let inbox = labels.iter().find(|l| l.kind == LabelKind::Inbox).map(|l| l.id.clone());
         let index = self.index_for(&account);
         let was_in_inbox: Vec<MessageId> = ids
@@ -4555,7 +4675,10 @@ impl MailWindow {
             let Some(owner) = owner else {
                 return crate::ui::toast(window, cx, crate::notify::Level::Info, "Select conversations from one account to move to a folder.");
             };
-            if by_account.keys().any(|a| a != &owner) {
+            // The folder must be that account's too: the Move picker can offer the active
+            // account's folders for another account's mail in All Inboxes. Nothing is changed.
+            let foreign_folder = !self.labels_for_account(&owner).iter().any(|l| &l.id == label_id);
+            if foreign_folder || by_account.keys().any(|a| a != &owner) {
                 return crate::ui::toast(window, cx, crate::notify::Level::Info, "Conversations can only be moved to folders in their own account.");
             }
             let ids = by_account.remove(&owner).unwrap_or_default();
@@ -4687,7 +4810,7 @@ impl MailWindow {
     /// conversations whatever folder the search began in, so there the newest message
     /// outside Trash is starred, which keeps the conversation in Starred.
     fn star_view(&self) -> MailboxView {
-        if self.all_inboxes_active() || !self.search_query.trim().is_empty() {
+        if self.all_inboxes_active() || self.has_active_search() {
             MailboxView::Kind(LabelKind::Inbox)
         } else {
             self.view.clone()
@@ -4947,9 +5070,13 @@ impl MailWindow {
     /// The Sync button: every account syncs now (ignoring retry pauses) and checks all its
     /// folders and messages against the server, repairing whatever drifted.
     pub(crate) fn sync_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(owner) = self.window_owner() {
-            let parent = owner.parent.clone();
-            owner.window.update(cx, |_, window, cx| parent.update(cx, |this, cx| this.sync_now(window, cx))).ok();
+        if self.is_detached() {
+            if let Some(owner) = self.live_window_owner(cx) {
+                let parent = owner.parent;
+                owner.window.update(cx, |_, window, cx| parent.update(cx, |this, cx| this.sync_now(window, cx))).ok();
+            } else {
+                crate::lifecycle::with_sync_owner(cx, |this, window, cx| this.sync_now(window, cx));
+            }
             return;
         }
         let active = self.account.id.clone();
@@ -4972,9 +5099,13 @@ impl MailWindow {
     /// blocks another.
     pub(crate) fn sync_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Only the main window syncs; composer and folder windows hand the request over.
-        if let Some(owner) = self.window_owner() {
-            let parent = owner.parent.clone();
-            owner.window.update(cx, |_, window, cx| parent.update(cx, |this, cx| this.sync_all(window, cx))).ok();
+        if self.is_detached() {
+            if let Some(owner) = self.live_window_owner(cx) {
+                let parent = owner.parent;
+                owner.window.update(cx, |_, window, cx| parent.update(cx, |this, cx| this.sync_all(window, cx))).ok();
+            } else {
+                crate::lifecycle::with_sync_owner(cx, |this, window, cx| this.sync_all(window, cx));
+            }
             return;
         }
         self.expire_idle_sessions(window, cx);
@@ -5238,10 +5369,13 @@ impl MailWindow {
         } else if !self.marked.is_empty() {
             self.marked.clear();
             cx.notify();
+        } else if self.search_autocomplete.open {
+            self.close_search_autocomplete(cx);
         } else if !self.search_query.is_empty() {
+            self.close_search_autocomplete(cx);
+            self.set_search(String::new(), window, cx);
             let input = self.search_input.clone();
             input.update(cx, |s, cx| s.set_value("", window, cx));
-            self.set_search(String::new(), window, cx);
             self.list_focus.focus(window, cx);
         } else {
             self.focus_current_module(window, cx);
@@ -5587,6 +5721,12 @@ impl MailWindow {
     fn on_switch_calendar(&mut self, _: &SwitchToCalendar, window: &mut Window, cx: &mut Context<Self>) {
         self.set_module(Module::Calendar, window, cx);
     }
+    fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_some() || self.account_setup.is_some() || self.palette.is_some() {
+            return;
+        }
+        self.toggle_sidebar(cx);
+    }
     /// The single-letter calendar shortcuts (T, D, W, M, A, arrows) must not fire while the
     /// user is typing in the event editor. Propagating lets the keystroke reach the text field.
     fn typing_in_event_editor(&self, window: &Window, cx: &App) -> bool {
@@ -5908,6 +6048,25 @@ impl MailWindow {
 
     // ------------------------------------------------------------------ body
 
+    pub(super) fn is_sidebar_collapsed(&self) -> bool {
+        self.sidebar_collapsed.is_collapsed(self.module)
+    }
+
+    pub(super) fn reset_panes(&mut self, cx: &mut Context<Self>) {
+        self.panes = cx.new(|_| ResizableState::default());
+    }
+
+    pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        let collapsed = self.sidebar_collapsed.toggle(self.module);
+        if !collapsed {
+            self.reset_panes(cx);
+        }
+        if !self.is_detached() {
+            self.save_setting("panes.sidebar_collapsed", &self.sidebar_collapsed);
+        }
+        cx.notify();
+    }
+
     fn schedule_pane_size_save(&mut self, cx: &mut Context<Self>) {
         self.pane_save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(250)).await;
@@ -5922,32 +6081,52 @@ impl MailWindow {
     fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let gutter = cx.palette().navigation_palette().sidebar;
         let main_panel = || resizable_panel().bg(gutter).pt(px(8.));
+        let collapsed_panel = |body: AnyElement| {
+            div().size_full().bg(gutter).pt(px(8.)).pl(px(4.)).child(body).into_any_element()
+        };
+        let on_sidebar_resize = cx.listener(|this, state: &Entity<ResizableState>, _window, cx| {
+            if let Some(w) = state.read(cx).sizes().first() {
+                let next = f32::from(*w);
+                if (this.sidebar_width - next).abs() > 0.5 {
+                    this.sidebar_width = next;
+                    this.schedule_pane_size_save(cx);
+                }
+            }
+        });
         // Keep the resize hit areas and cursors, with no painted pane dividers.
         let handles: gpui_kit::base::ResizeHandleRenderer = std::rc::Rc::new(|_, _, _| Some(Empty.into_any_element()));
+        let collapsed = self.is_sidebar_collapsed();
         if matches!(self.module, Module::Contacts | Module::Calendar) {
             self.browser_bodies.borrow_mut().clear();
             self.prepared_docs.borrow_mut().clear();
             self.preparing_docs.borrow_mut().clear();
         }
         if self.module == Module::Contacts {
-            let contacts = rounded_pane(self.render_contacts_main(cx), gutter, px(0.));
+            let contacts = rounded_pane(self.render_contacts_main(cx), gutter, px(0.)).into_any_element();
+            if collapsed {
+                return collapsed_panel(contacts);
+            }
             return h_resizable("main-contacts")
                 .with_state(&self.panes)
                 .with_handle_appearance(handles)
                 .child(resizable_panel().size(px(self.sidebar_width)).size_range(px(180.)..px(360.)).child(self.render_contacts_sidebar(cx).into_any_element()))
-                .child(main_panel().child(contacts.into_any_element()))
+                .child(main_panel().child(contacts))
+                .on_resize(on_sidebar_resize)
                 .into_any_element();
         }
         if self.module == Module::Calendar {
-            let calendar = rounded_pane(self.render_calendar_main(cx), gutter, px(0.));
+            let calendar = rounded_pane(self.render_calendar_main(cx), gutter, px(0.)).into_any_element();
+            if collapsed {
+                return collapsed_panel(calendar);
+            }
             return h_resizable("main-calendar")
                 .with_state(&self.panes)
                 .with_handle_appearance(handles)
                 .child(resizable_panel().size(px(self.sidebar_width)).size_range(px(180.)..px(360.)).child(self.render_calendar_sidebar(cx).into_any_element()))
-                .child(main_panel().child(calendar.into_any_element()))
+                .child(main_panel().child(calendar))
+                .on_resize(on_sidebar_resize)
                 .into_any_element();
         }
-        let sidebar = self.render_sidebar(cx).into_any_element();
         let list = rounded_pane(self.render_list(cx), gutter, px(8.)).into_any_element();
         let reader = rounded_pane(self.render_reader(cx), gutter, px(0.)).into_any_element();
 
@@ -5982,20 +6161,17 @@ impl MailWindow {
                 })),
         };
 
+        if collapsed {
+            return collapsed_panel(content.into_any_element());
+        }
+
+        let sidebar = self.render_sidebar(cx).into_any_element();
         h_resizable("main")
             .with_state(&self.panes)
             .with_handle_appearance(handles)
             .child(resizable_panel().size(px(self.sidebar_width)).size_range(px(180.)..px(360.)).child(sidebar))
             .child(main_panel().child(content))
-            .on_resize(cx.listener(|this, state: &Entity<ResizableState>, _window, cx| {
-                if let Some(w) = state.read(cx).sizes().first() {
-                    let next = f32::from(*w);
-                    if (this.sidebar_width - next).abs() > 0.5 {
-                        this.sidebar_width = next;
-                        this.schedule_pane_size_save(cx);
-                    }
-                }
-            }))
+            .on_resize(on_sidebar_resize)
             .into_any_element()
     }
 }
@@ -6163,6 +6339,7 @@ impl Render for MailWindow {
             .on_action(cx.listener(Self::on_switch_mail))
             .on_action(cx.listener(Self::on_switch_calendar))
             .on_action(cx.listener(Self::on_switch_contacts))
+            .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_cal_prev))
             .on_action(cx.listener(Self::on_cal_next))
             .on_action(cx.listener(Self::on_cal_today))
@@ -6512,5 +6689,44 @@ mod multi_account_tests {
         assert_eq!(draft.account_id, b.id);
         assert_ne!(draft.account_id, a.id);
         assert_eq!(draft.in_reply_to, Some(source.id));
+    }
+}
+
+#[cfg(test)]
+mod sidebar_collapse_tests {
+    use super::{Module, SidebarCollapsed};
+    use gpui_kit::AssetSource;
+
+    #[test]
+    fn collapsed_state_toggles_and_persists_per_module() {
+        let mut state = SidebarCollapsed::default();
+        assert!(!state.is_collapsed(Module::Mail));
+        assert!(!state.is_collapsed(Module::Calendar));
+        assert!(!state.is_collapsed(Module::Contacts));
+
+        assert!(state.toggle(Module::Contacts));
+        assert!(!state.is_collapsed(Module::Mail));
+        assert!(!state.is_collapsed(Module::Calendar));
+        assert!(state.is_collapsed(Module::Contacts));
+
+        assert!(state.toggle(Module::Mail));
+        assert!(state.is_collapsed(Module::Mail));
+        assert!(!state.is_collapsed(Module::Calendar));
+
+        let json = serde_json::to_string(&state).unwrap();
+        let decoded: SidebarCollapsed = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, state);
+
+        // Partial legacy JSON fills missing modules with `false`.
+        let partial: SidebarCollapsed = serde_json::from_str(r#"{"calendar":true}"#).unwrap();
+        assert!(!partial.mail);
+        assert!(partial.calendar);
+        assert!(!partial.contacts);
+    }
+
+    #[test]
+    fn sidebar_toggle_icons_are_bundled() {
+        assert!(crate::assets::Assets.load("icons/panel-left-open.svg").unwrap().is_some());
+        assert!(crate::assets::Assets.load("icons/panel-left-close.svg").unwrap().is_some());
     }
 }

@@ -8,13 +8,18 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::base::InteractiveElementExt as _;
-use gpui_kit::component::{Sizable, StyledExt};
+use gpui_kit::component::{Disableable, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use gpui_kit::base::{h_flex, v_flex};
 use overlook_core::sanitize::text_to_html;
 use overlook_core::time::format_full;
 use overlook_core::*;
+
+mod wide_mail;
+pub(crate) use wide_mail::{sideways_step, ARROW_STEP};
+
+const MESSAGE_KEY: &str = "message-";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PreparedDocKey {
@@ -105,14 +110,15 @@ impl MailWindow {
         let mut active = std::collections::HashSet::new();
         let reserved = self.composer.as_ref().map_or(0, |c| usize::from(c.preview) + usize::from(c.quote_shown));
         let reading = self.outbox_selected.is_none() && (self.composer.is_none() || self.composer_is_inline());
-        if let Some(summary) = self.active_summary().filter(|_| reading) {
-            active.insert(format!("message-{}", summary.latest_message_id));
+        // Also releases other windows' reading browsers when another window enables plain text.
+        if let Some(summary) = self.active_summary().filter(|_| reading && !self.reading_plain_text()) {
+            active.insert(format!("{MESSAGE_KEY}{}", summary.latest_message_id));
             if let Some(source) = self.composer.as_ref().and_then(|c| c.draft.in_reply_to.as_ref()).filter(|id| self.expanded.contains(id)) {
-                active.insert(format!("message-{source}"));
+                active.insert(format!("{MESSAGE_KEY}{source}"));
             }
             for message in self.thread.iter().rev().filter(|m| self.expanded.contains(&m.id)) {
                 if active.len() >= 4 - reserved { break; }
-                active.insert(format!("message-{}", message.id));
+                active.insert(format!("{MESSAGE_KEY}{}", message.id));
             }
         }
         *self.live_browser_messages.borrow_mut() = active.clone();
@@ -139,7 +145,7 @@ impl MailWindow {
         allow_remote: bool,
         cx: &mut Context<Self>,
     ) -> (AnyElement, usize) {
-        let reading = key.starts_with("message-");
+        let reading = key.starts_with(MESSAGE_KEY);
         let appearance = cx.palette().email_body_appearance(reading && self.prefs.dark_message_body);
         if reading && !self.live_browser_messages.borrow().contains(&key) {
             return (self.message_text_fallback(original, &key, appearance, cx), 0);
@@ -252,6 +258,9 @@ impl MailWindow {
                 if let Some(scroll) = native_scroll { body.attach_native_scroll(scroll); }
                 body
             });
+            if reading {
+                cx.subscribe(&view, |_, _, _: &crate::browser_body::FitChanged, cx| cx.notify()).detach();
+            }
             cache.insert(key, (doc_key, count, view.clone()));
             return (email_paper(view, appearance, cx).into_any_element(), count);
         }
@@ -378,41 +387,81 @@ impl MailWindow {
         }
     }
 
-    /// A plain-text message, drawn natively: no browser process, nothing to wait for.
-    /// `plain_text_html` is memoized per message so `render()` does not rebuild it every frame.
-    fn native_text_body(&self, m: &Message, appearance: EmailBodyAppearance, cx: &App) -> AnyElement {
-        let text = m.body.text.as_deref().unwrap_or_default();
-        let html = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            text.len().hash(&mut h);
-            text.as_bytes().get(..256).hash(&mut h);
-            text.as_bytes().get(text.len().saturating_sub(256)..).hash(&mut h);
-            let fp = h.finish();
-            let mut cache = self.plain_text_html_cache.borrow_mut();
-            if let Some((old_fp, cached)) = cache.get(&m.id) {
-                if *old_fp == fp {
-                    cached.clone()
-                } else {
-                    let built: SharedString = plain_text_html(text).into();
-                    cache.insert(m.id.clone(), (fp, built.clone()));
-                    built
-                }
-            } else {
-                let built: SharedString = plain_text_html(text).into();
-                cache.insert(m.id.clone(), (fp, built.clone()));
-                built
+    fn native_text_body(&self, m: &Message, appearance: EmailBodyAppearance, cx: &mut Context<Self>) -> AnyElement {
+        let text = m.body.text.as_deref().filter(|t| !t.trim().is_empty());
+        let fp = body_fingerprint(&m.body);
+        let cached = self.plain_text_html_cache.borrow().get(&m.id).filter(|view| view.fp == fp).cloned();
+        let view = cached.unwrap_or_else(|| {
+            let interim = NativeText::new(fp, text.unwrap_or(&m.snippet), false);
+            self.plain_text_html_cache.borrow_mut().insert(m.id.clone(), interim.clone());
+            if let Some(html) = m.body.html.as_deref() {
+                self.convert_html_text(&m.id, fp, text, html, &m.snippet, cx);
             }
-        };
+            interim
+        });
         let body = NativeTextBody {
             id: SharedString::from(format!("text-{}", m.id)),
-            html,
-            has_content: !text.trim().is_empty(),
+            html: view.html,
+            has_content: view.has_content,
             font_family: SharedString::from(self.prefs.fonts.effective_native_reading_family().to_owned()),
             font_size: self.prefs.fonts.native_reading_size(),
             appearance,
         };
-        email_paper(body, appearance, cx).into_any_element()
+        let content = v_flex()
+            .when(view.too_large, |d| {
+                d.child(
+                    div()
+                        .px(px(8.))
+                        .pt(px(8.))
+                        .text_size(crate::ui::ui_px(12.))
+                        .opacity(0.75)
+                        .child("This message is too large to show as plain text, so only its preview is shown."),
+                )
+            })
+            .child(body);
+        email_paper(content, appearance, cx).into_any_element()
+    }
+
+    fn convert_html_text(&self, id: &MessageId, fp: u64, text: Option<&str>, html: &str, snippet: &str, cx: &mut Context<Self>) {
+        // Checked before anything is copied: the body may be megabytes.
+        if self.plain_text_converting.borrow().get(id) == Some(&fp) {
+            return;
+        }
+        self.plain_text_converting.borrow_mut().insert(id.clone(), fp);
+        let (id, text, html, snippet) = (id.clone(), text.map(str::to_owned), html.to_owned(), snippet.to_owned());
+        cx.spawn(async move |this, cx| {
+            let view = cx
+                .background_spawn(async move {
+                    use overlook_core::sanitize::{reading_text, ReadingText};
+                    match reading_text(text.as_deref(), &html) {
+                        ReadingText::Authored => NativeText::new(fp, text.as_deref().unwrap_or_default(), false),
+                        ReadingText::Converted(converted) => NativeText::new(fp, &converted, false),
+                        ReadingText::TooLarge => NativeText::new(fp, &snippet, true),
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.plain_text_converting.borrow().get(&id) == Some(&fp) {
+                    this.plain_text_converting.borrow_mut().remove(&id);
+                    this.plain_text_html_cache.borrow_mut().insert(id, view);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn reading_plain_text(&self) -> bool {
+        self.prefs.prefer_plain_text || !crate::browser_engine::browser_available()
+    }
+
+    pub(super) fn toggle_plain_text(&mut self, cx: &mut Context<Self>) {
+        self.prefs.prefer_plain_text = !self.prefs.prefer_plain_text;
+        // A pre-render already under way would otherwise still start Chromium.
+        self.prerender = None;
+        self.save_prefs(cx);
+        cx.notify();
     }
 
     fn toggle_message_body_appearance(&mut self, cx: &mut Context<Self>) {
@@ -538,6 +587,29 @@ impl MailWindow {
                                 .accessibility_label(body_theme_label)
                                 .tooltip(body_theme_label)
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_message_body_appearance(cx))),
+                        )
+                    })
+                    .when(newest.is_some(), |d| {
+                        let plain = self.prefs.prefer_plain_text;
+                        let forced = !plain && !crate::browser_engine::browser_available();
+                        let label = if forced {
+                            "Plain text: no Chromium-based browser was found"
+                        } else if plain {
+                            "Show formatted messages"
+                        } else {
+                            "Show messages as plain text"
+                        };
+                        d.child(
+                            Button::new("message-plain-text")
+                                .ghost()
+                                .small()
+                                .size(px(32.))
+                                .p(px(0.))
+                                .disabled(forced)
+                                .child(icon("type").size(px(17.)).text_color(if plain || forced { p.accent } else { p.muted }))
+                                .accessibility_label(label)
+                                .tooltip(label)
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_plain_text(cx))),
                         )
                     })
                     .when(self.can_snooze_account(&summary.account_id), |d| {
@@ -706,6 +778,13 @@ impl MailWindow {
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         let stroke = &event.keystroke;
                         if stroke.modifiers.control || stroke.modifiers.platform || stroke.modifiers.alt || stroke.modifiers.shift { return; }
+                        if let Some(step) = sideways_step(&stroke.key) {
+                            if this.scroll_bodies_sideways(step, cx) {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }
+                            return;
+                        }
                         let old = this.reader_scroll.offset();
                         let page = this.reader_scroll.bounds().size.height * 0.9;
                         let next = match stroke.key.as_str() {
@@ -713,8 +792,8 @@ impl MailWindow {
                             "pagedown" => old.y - page,
                             "home" => px(0.),
                             "end" => -this.reader_scroll.max_offset().y,
-                            "up" => old.y + px(40.),
-                            "down" => old.y - px(40.),
+                            "up" => old.y + ARROW_STEP,
+                            "down" => old.y - ARROW_STEP,
                             _ => return,
                         };
                         this.cancel_composer_reveal();
@@ -818,17 +897,19 @@ impl MailWindow {
 
     fn render_message_expanded(&self, m: &Message, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *cx.palette();
-        let rich_body = self.live_browser_messages.borrow().contains(&format!("message-{}", m.id));
+        let plain_text = self.reading_plain_text();
+        let body_key = format!("{MESSAGE_KEY}{}", m.id);
+        let rich_body = self.live_browser_messages.borrow().contains(&body_key);
         let attachments: Vec<&Attachment> = m.attachments.iter().filter(|a| !rich_body || !embedded_in_body(a, &m.body)).collect();
         let who = if m.is_outgoing { Address::named("You", &self.account_email(&m.account_id)) } else { m.from.clone() };
         let owner = self.owner();
         let allow_remote = self.remote_allowed.contains(&m.id) || self.prefs.remote_images == RemoteImages::Allow;
-        let (body_view, remote_resources) = if m.body.html.is_none() && m.body.text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        let (body_view, remote_resources) = if plain_text || (m.body.html.is_none() && m.body.text.as_deref().is_some_and(|t| !t.trim().is_empty())) {
             (self.native_text_body(m, p.email_body_appearance(self.prefs.dark_message_body), cx), 0)
         } else {
             let content_rev = self.thread_revision.wrapping_mul(31) ^ self.thread_history_revision;
             self.browser_message_body(
-                format!("message-{}", m.id),
+                body_key.clone(),
                 content_rev,
                 || self.thread_history.get(&m.id).cloned().unwrap_or_else(|| Self::message_source(m)),
                 Some(m),
@@ -836,10 +917,20 @@ impl MailWindow {
                 cx,
             )
         };
+        let shrunk = self
+            .browser_bodies
+            .borrow()
+            .get(&body_key)
+            .and_then(|(_, _, body)| body.read(cx).fit());
         let sender_email = if m.is_outgoing { self.account_email(&m.account_id) } else { m.from.email.clone() };
         let mid = m.id.clone();
         let is_latest = self.active_summary().is_some_and(|s| s.latest_message_id == m.id);
-        let collapse_id = m.id.clone();
+        let header_open = self.header_expanded.contains(&m.id);
+        let toggle_header_id = m.id.clone();
+        let toggle_btn_id = m.id.clone();
+        let menu_header_id = m.id.clone();
+        let menu_collapse_id = m.id.clone();
+        let collapse_btn_id = m.id.clone();
         let menu_message = m.clone();
         let t = cx.entity().downgrade();
 
@@ -857,12 +948,12 @@ impl MailWindow {
                     .items_start()
                     .flex_wrap()
                     .gap(px(12.))
-                    .when(!is_latest, |d| d.cursor_pointer())
+                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _w, cx| {
-                        if !is_latest {
-                            this.expanded.remove(&collapse_id);
-                            cx.notify();
+                        if !this.header_expanded.remove(&toggle_header_id) {
+                            this.header_expanded.insert(toggle_header_id.clone());
                         }
+                        cx.notify();
                     }))
                     .child(if m.is_outgoing { owner_avatar(&owner, 34., &p) } else { avatar(&who, 34., &p) })
                     .child(
@@ -883,18 +974,68 @@ impl MailWindow {
                                     .when(!sender_email.eq_ignore_ascii_case(&who.display_name()), |d| d.child(div().text_size(crate::ui::ui_px(12.)).font_weight(FontWeight::NORMAL).text_color(p.muted).child(format!("<{sender_email}>"))));
                                 self.contact_trigger("from", &m.id, &who, sender, cx)
                             })
-                            .child(self.render_recipients(m, cx)),
+                            .when(!header_open, |d| d.child(self.render_recipients(m, cx)))
+                            .when(header_open, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(crate::ui::ui_px(11.))
+                                        .text_color(p.muted)
+                                        .child("Full header · click to collapse"),
+                                )
+                            }),
                     )
                     // When it was sent, over the message's own commands: reply, reply all,
                     // forward, and the rest in a menu, joined in one segmented group.
                     .child(v_flex().items_end().gap(px(6.))
-                        .child(div().text_size(crate::ui::ui_px(12.)).text_color(p.muted).child(format!("{} · {}", overlook_core::tz::zoned(m.date).strftime("%b %-d, %Y"), overlook_core::tz::format_clock(m.date))))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .children(shrunk.map(|shrunk| wide_mail::shrunk_badge(&m.id, shrunk, p.muted)))
+                                .child(div().text_size(crate::ui::ui_px(12.)).text_color(p.muted).child(format!("{} · {}", overlook_core::tz::zoned(m.date).strftime("%b %-d, %Y"), overlook_core::tz::format_clock(m.date))))
+                                .child(
+                                    Button::new(SharedString::from(format!("hdr-toggle-{}", m.id)))
+                                        .ghost()
+                                        .xsmall()
+                                        .size(px(22.))
+                                        .p(px(0.))
+                                        .child(icon(if header_open { "chevron-up" } else { "chevron-down" }).size(px(14.)).text_color(p.muted))
+                                        .accessibility_label(if header_open { "Show compact header" } else { "Show full header" })
+                                        .tooltip(if header_open { "Show compact header" } else { "Show full header" })
+                                        .on_click(cx.listener(move |this, _, _w, cx| {
+                                            cx.stop_propagation();
+                                            if !this.header_expanded.remove(&toggle_btn_id) {
+                                                this.header_expanded.insert(toggle_btn_id.clone());
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(!is_latest, |d| {
+                                    d.child(
+                                        Button::new(SharedString::from(format!("msg-collapse-{}", m.id)))
+                                            .ghost()
+                                            .xsmall()
+                                            .size(px(22.))
+                                            .p(px(0.))
+                                            .child(icon("chevrons-down-up").size(px(13.)).text_color(p.muted))
+                                            .accessibility_label("Collapse message")
+                                            .tooltip("Collapse message")
+                                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                                cx.stop_propagation();
+                                                this.expanded.remove(&collapse_btn_id);
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        )
                         .child(h_flex()
+                            .id(SharedString::from(format!("macts-{}", m.id)))
                             .items_center()
                             .rounded(px(8.))
                             .border_1()
                             .border_color(p.control_border.opacity(0.45))
                             .overflow_hidden()
+                            .on_click(|_, _, cx| cx.stop_propagation())
                             .child(self.message_reply_actions(m, true, cx))
                             .child(
                         Button::new(SharedString::from(format!("mmenu-{}", m.id)))
@@ -918,6 +1059,28 @@ impl MailWindow {
                                 let menu = item(menu, "Reply all", t.clone(), m.clone(), |this, m, w, cx| this.reply_to(DraftKind::ReplyAll, m, w, cx));
                                 let menu = item(menu, "Forward", t.clone(), m.clone(), |this, m, w, cx| this.reply_to(DraftKind::Forward, m, w, cx));
                                 let menu = menu.separator();
+                                let th = t.clone();
+                                let hid = menu_header_id.clone();
+                                let menu = menu.item(PopupMenuItem::new(if header_open { "Show compact header" } else { "Show full header" }).on_click(move |_, _w, cx| {
+                                    let _ = th.update(cx, |this, cx| {
+                                        if !this.header_expanded.remove(&hid) {
+                                            this.header_expanded.insert(hid.clone());
+                                        }
+                                        cx.notify();
+                                    });
+                                }));
+                                let menu = if !is_latest {
+                                    let tc = t.clone();
+                                    let cid = menu_collapse_id.clone();
+                                    menu.item(PopupMenuItem::new("Collapse message").on_click(move |_, _w, cx| {
+                                        let _ = tc.update(cx, |this, cx| {
+                                            this.expanded.remove(&cid);
+                                            cx.notify();
+                                        });
+                                    }))
+                                } else {
+                                    menu
+                                };
                                 let menu = item(menu, if m.is_read { "Mark as unread" } else { "Mark as read" }, t.clone(), m.clone(), |this, m, w, cx| {
                                     let read = !m.is_read;
                                     this.set_read_for(&m.account_id, vec![m.id.clone()], read, w, cx)
@@ -930,6 +1093,7 @@ impl MailWindow {
                             )),
                     ),
             )
+            .when(header_open, |d| d.child(self.render_expanded_header_panel(m, cx)))
             .children(self.pinned_contact_card(m, cx))
             .when(!m.body.is_cached(), |d| {
                 d.child(
@@ -987,6 +1151,54 @@ impl MailWindow {
                         ),
                 )
             })
+            .when(plain_text && m.body.html.is_some(), |d| {
+                let missing = !self.prefs.prefer_plain_text;
+                let text = if !missing {
+                    "Shown as plain text. Formatting, images and layout are not displayed."
+                } else if self.browser_retry_missed {
+                    "Still no Chromium-based browser found. Install Chromium (or Google Chrome, Brave, Microsoft Edge or Vivaldi), \
+                     or set OVERLOOK_BROWSER_BIN to its absolute path, then retry."
+                } else {
+                    "Simplified plain-text view: no Chromium-based browser was found to show this message's formatting. \
+                     Install Chromium (or Google Chrome, Brave, Microsoft Edge or Vivaldi), or set OVERLOOK_BROWSER_BIN to its absolute path."
+                };
+                d.child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(p.chip)
+                        .text_size(crate::ui::ui_px(12.))
+                        .text_color(p.muted)
+                        .child(icon(if missing { "circle-alert" } else { "type" }).flex_none().size(px(14.)).text_color(p.muted))
+                        .child(div().flex_1().min_w_0().child(text))
+                        .child(if missing {
+                            Button::new(SharedString::from(format!("browser-retry-{}", m.id)))
+                                .ghost()
+                                .xsmall()
+                                .label("Retry")
+                                .on_click(cx.listener(|_this, _, _window, cx| {
+                                    cx.spawn(async move |this, cx| {
+                                        let found = cx.background_spawn(async { crate::browser_engine::detect_browser() }).await;
+                                        this.update(cx, |this, cx| {
+                                            this.browser_retry_missed = !found;
+                                            cx.notify();
+                                        })
+                                        .ok();
+                                    })
+                                    .detach();
+                                }))
+                        } else {
+                            Button::new(SharedString::from(format!("show-formatted-{}", m.id)))
+                                .ghost()
+                                .xsmall()
+                                .label("Show formatted")
+                                .on_click(cx.listener(|this, _, _window, cx| this.toggle_plain_text(cx)))
+                        }),
+                )
+            })
             .child(div().w_full().min_w_0().child(body_view))
             .when(!attachments.is_empty(), |d| {
                 let total: u64 = attachments.iter().map(|a| a.size_bytes).sum();
@@ -1026,6 +1238,175 @@ impl MailWindow {
                 )
             })
             .child(self.message_reply_actions(m, false, cx))
+    }
+
+    fn header_addr_trigger(
+        &self,
+        msg_id: &MessageId,
+        group: &str,
+        idx: usize,
+        addr: &Address,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = *cx.palette();
+        let text = format_header_address(addr);
+        let label = div()
+            .id(SharedString::from(format!("hdr-{group}-{msg_id}-{idx}")))
+            .text_size(crate::ui::ui_px(12.))
+            .text_color(p.foreground)
+            .hover(|d| d.text_color(p.accent))
+            .child(text);
+        self.contact_trigger(&format!("hdr-{group}-{idx}"), msg_id, addr, label, cx)
+    }
+
+    fn header_addr_list(
+        &self,
+        msg_id: &MessageId,
+        group: &str,
+        addrs: &[Address],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = *cx.palette();
+        let last = addrs.len().saturating_sub(1);
+        h_flex()
+            .flex_wrap()
+            .items_baseline()
+            .gap_x(px(6.))
+            .gap_y(px(2.))
+            .children(addrs.iter().enumerate().map(|(i, a)| {
+                h_flex()
+                    .items_baseline()
+                    .child(self.header_addr_trigger(msg_id, group, i, a, cx))
+                    .when(i < last, |d| d.child(div().text_color(p.muted).child(",")))
+            }))
+            .into_any_element()
+    }
+
+    /// Full multi-row header panel shown when clicking a compact message header:
+    /// full `From`, optional `Reply-To`, untruncated `To`/`Cc`/`Bcc` with email addresses,
+    /// full date/time, subject, and optional account/labels.
+    fn render_expanded_header_panel(&self, m: &Message, cx: &mut Context<Self>) -> AnyElement {
+        let p = *cx.palette();
+        let account = self.known_account(&m.account_id);
+        let owner = account
+            .as_ref()
+            .map(|a| Address::named(&a.display_name, &a.email))
+            .unwrap_or_else(|| self.owner());
+        let details = MessageHeaderDetails::from_message(m, &owner, self.accounts.len(), &self.time_zone);
+        let account_labels = self.labels_for_account(&m.account_id);
+        let user_labels: Vec<(String, Option<Hsla>)> = m
+            .label_ids
+            .iter()
+            .filter_map(|id| account_labels.iter().find(|l| &l.id == id))
+            .filter(|l| l.kind == LabelKind::User)
+            .map(|l| {
+                (
+                    overlook_core::sidebar::folder_title(&l.name).to_owned(),
+                    p.label_color(l.color.as_deref()),
+                )
+            })
+            .collect();
+
+        let row = |label: &'static str, value: AnyElement| -> AnyElement {
+            h_flex()
+                .items_baseline()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .w(px(64.))
+                        .flex_none()
+                        .text_size(crate::ui::ui_px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.muted)
+                        .child(label),
+                )
+                .child(div().flex_1().min_w_0().child(value))
+                .into_any_element()
+        };
+
+        let from_el = self.header_addr_trigger(&m.id, "from", 0, &details.from, cx);
+        let reply_to_el = details
+            .reply_to
+            .as_ref()
+            .map(|rt| self.header_addr_trigger(&m.id, "reply-to", 0, rt, cx));
+        let to_el = self.header_addr_list(&m.id, "to", &details.to, cx);
+        let cc_el = (!details.cc.is_empty()).then(|| self.header_addr_list(&m.id, "cc", &details.cc, cx));
+        let bcc_el = (!details.bcc.is_empty()).then(|| self.header_addr_list(&m.id, "bcc", &details.bcc, cx));
+
+        let collapse_id = m.id.clone();
+        v_flex()
+            .id(SharedString::from(format!("mhead-full-{}", m.id)))
+            .w_full()
+            .px(px(12.))
+            .py(px(10.))
+            .gap(px(6.))
+            .rounded(px(8.))
+            .bg(p.chip.opacity(0.55))
+            .border_1()
+            .border_color(p.divider)
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _w, cx| {
+                this.header_expanded.remove(&collapse_id);
+                cx.notify();
+            }))
+            .child(row("From", from_el))
+            .children(reply_to_el.map(|el| row("Reply-To", el)))
+            .child(row("To", to_el))
+            .children(cc_el.map(|el| row("Cc", el)))
+            .children(bcc_el.map(|el| row("Bcc", el)))
+            .child(row(
+                "Date",
+                div()
+                    .text_size(crate::ui::ui_px(12.))
+                    .text_color(p.foreground)
+                    .child(details.full_date)
+                    .into_any_element(),
+            ))
+            .when(!details.subject.is_empty(), |d| {
+                d.child(row(
+                    "Subject",
+                    div()
+                        .text_size(crate::ui::ui_px(12.))
+                        .text_color(p.foreground)
+                        .child(details.subject)
+                        .into_any_element(),
+                ))
+            })
+            .children(details.account.map(|acct| {
+                row(
+                    "Account",
+                    div()
+                        .text_size(crate::ui::ui_px(12.))
+                        .text_color(p.muted)
+                        .child(acct)
+                        .into_any_element(),
+                )
+            }))
+            .when(!user_labels.is_empty(), |d| {
+                d.child(row(
+                    "Labels",
+                    h_flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .children(user_labels.into_iter().map(|(name, color)| {
+                            h_flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .h(px(20.))
+                                .px(px(8.))
+                                .rounded(px(10.))
+                                .bg(p.message_surface())
+                                .border_1()
+                                .border_color(p.divider)
+                                .text_size(crate::ui::ui_px(11.))
+                                .text_color(p.foreground)
+                                .children(color.map(|c| div().size(px(6.)).rounded_full().bg(c)))
+                                .child(name)
+                        }))
+                        .into_any_element(),
+                ))
+            })
+            .into_any_element()
     }
 
     /// Reply, reply all and forward for one message: icon segments in its header
@@ -1549,6 +1930,38 @@ fn format_sent_receipt_row(entry: &ConfirmedReadReceipt, zone: &overlook_core::t
     format!("{detail} Received {when}.")
 }
 
+fn safe_inline_image_mime(mime_type: &str) -> Option<&'static str> {
+    let base = mime_type.split(';').next().unwrap_or("").trim();
+    if base.eq_ignore_ascii_case("image/png") {
+        Some("image/png")
+    } else if base.eq_ignore_ascii_case("image/jpeg") {
+        Some("image/jpeg")
+    } else if base.eq_ignore_ascii_case("image/gif") {
+        Some("image/gif")
+    } else if base.eq_ignore_ascii_case("image/webp") {
+        Some("image/webp")
+    } else if base.eq_ignore_ascii_case("image/bmp") {
+        Some("image/bmp")
+    } else if base.eq_ignore_ascii_case("image/avif") {
+        Some("image/avif")
+    } else {
+        None
+    }
+}
+
+fn is_safe_inline_data_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("data:") else {
+        return false;
+    };
+    let Some((mime, payload)) = rest.split_once(";base64,") else {
+        return false;
+    };
+    safe_inline_image_mime(mime).is_some()
+        && payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
 /// Replaces `cid:` image references with already-encoded `data:` URLs.
 fn apply_inline_image_urls(html: String, pairs: &[(String, String)]) -> String {
     if !html.contains("cid:") {
@@ -1556,6 +1969,9 @@ fn apply_inline_image_urls(html: String, pairs: &[(String, String)]) -> String {
     }
     let mut out = html;
     for (cid, url) in pairs {
+        if !is_safe_inline_data_url(url) {
+            continue;
+        }
         let needle = format!("src=\"cid:{cid}\"");
         if !out.contains(&needle) {
             continue;
@@ -1575,6 +1991,7 @@ fn apply_inline_image_urls(html: String, pairs: &[(String, String)]) -> String {
 fn encode_inline_image_file(path: &std::path::Path, mime_type: &str) -> Option<String> {
     use std::io::Read;
     const MAX_INLINE_BYTES: usize = 3 * 1024 * 1024;
+    let mime = safe_inline_image_mime(mime_type)?;
     let file = std::fs::File::open(path).ok()?;
     if file.metadata().ok()?.len() > MAX_INLINE_BYTES as u64 {
         return None;
@@ -1584,7 +2001,6 @@ fn encode_inline_image_file(path: &std::path::Path, mime_type: &str) -> Option<S
     if bytes.len() > MAX_INLINE_BYTES {
         return None;
     }
-    let mime = mime_type.split(';').next().unwrap_or("image/png").trim();
     Some(format!("data:{mime};base64,{}", base64_encode(&bytes)))
 }
 
@@ -1728,6 +2144,34 @@ fn placeholder_text(source: &str) -> String {
     out
 }
 
+#[derive(Clone)]
+pub(super) struct NativeText {
+    fp: u64,
+    html: SharedString,
+    has_content: bool,
+    too_large: bool,
+}
+
+impl NativeText {
+    fn new(fp: u64, text: &str, too_large: bool) -> Self {
+        Self { fp, html: plain_text_html(text).into(), has_content: !text.trim().is_empty(), too_large }
+    }
+}
+
+fn body_fingerprint(body: &Body) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for part in [&body.text, &body.html] {
+        let part = part.as_deref();
+        part.is_some().hash(&mut h);
+        let part = part.unwrap_or_default();
+        part.len().hash(&mut h);
+        part.as_bytes().get(..256).hash(&mut h);
+        part.as_bytes().get(part.len().saturating_sub(256)..).hash(&mut h);
+    }
+    h.finish()
+}
+
 /// Plain text as simple HTML for the native text view: lines kept, links clickable.
 fn plain_text_html(text: &str) -> String {
     fn escape(s: &str) -> String {
@@ -1744,9 +2188,11 @@ fn plain_text_html(text: &str) -> String {
                 if j > 0 {
                     out.push(' ');
                 }
-                let bare = word.trim_end_matches(['.', ',', ')', ';', ':', '!', '?']);
+                let inner = word.trim_start_matches(['(', '<', '[', '"', '\'']);
+                let lead = &word[..word.len() - inner.len()];
+                let bare = inner.trim_end_matches(['.', ',', ')', ';', ':', '!', '?', '>', ']', '"', '\'']);
                 if bare.starts_with("https://") || bare.starts_with("http://") {
-                    out.push_str(&format!("<a href=\"{0}\">{0}</a>{1}", escape(bare), escape(&word[bare.len()..])));
+                    out.push_str(&format!("{2}<a href=\"{0}\">{0}</a>{1}", escape(bare), escape(&inner[bare.len()..]), escape(lead)));
                 } else {
                     out.push_str(&escape(word));
                 }
@@ -1882,8 +2328,89 @@ fn email_paper(body: impl IntoElement, appearance: EmailBodyAppearance, cx: &App
         .child(body)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MessageHeaderDetails {
+    from: Address,
+    reply_to: Option<Address>,
+    to: Vec<Address>,
+    cc: Vec<Address>,
+    bcc: Vec<Address>,
+    full_date: String,
+    subject: String,
+    account: Option<String>,
+}
+
+impl MessageHeaderDetails {
+    fn from_message(
+        m: &Message,
+        owner: &Address,
+        account_count: usize,
+        zone: &overlook_core::tz::TimeZone,
+    ) -> Self {
+        let from = if m.is_outgoing { owner.clone() } else { m.from.clone() };
+        let reply_to = m
+            .reply_to
+            .as_ref()
+            .filter(|rt| !rt.email.eq_ignore_ascii_case(&from.email))
+            .cloned();
+        let to = if m.to.is_empty() {
+            vec![owner.clone()]
+        } else {
+            m.to.clone()
+        };
+        let base_date = overlook_core::time::format_full(m.date, zone);
+        let tz_abbr = overlook_core::tz::in_zone(m.date, zone)
+            .strftime("%Z")
+            .to_string();
+        let full_date = if !tz_abbr.is_empty() && !base_date.contains(&tz_abbr) {
+            format!("{base_date} {tz_abbr}")
+        } else {
+            base_date
+        };
+        let account = (account_count > 1).then(|| format_header_address(owner));
+        Self {
+            from,
+            reply_to,
+            to,
+            cc: m.cc.clone(),
+            bcc: m.bcc.clone(),
+            full_date,
+            subject: m.subject.trim().to_owned(),
+            account,
+        }
+    }
+}
+
+fn format_header_address(addr: &Address) -> String {
+    match &addr.name {
+        Some(name) if !name.trim().is_empty() && !name.trim().eq_ignore_ascii_case(&addr.email) => {
+            format!("{} <{}>", name.trim(), addr.email)
+        }
+        _ => addr.email.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plain_text_links_keep_surrounding_punctuation_outside() {
+        let html = super::plain_text_html("Reset password (https://example.test/reset?token=a&b=1). Or <https://example.test/>");
+        assert!(html.contains(r#"(<a href="https://example.test/reset?token=a&amp;b=1">https://example.test/reset?token=a&amp;b=1</a>)."#), "{html}");
+        assert!(html.contains(r#"&lt;<a href="https://example.test/">https://example.test/</a>&gt;"#), "{html}");
+        assert!(super::plain_text_html("<b>(https://x.test/\"><img>)").contains("&lt;b&gt;"));
+    }
+
+    #[test]
+    fn body_fingerprint_tracks_each_part() {
+        use overlook_core::Body;
+        let body = |text: Option<&str>, html: Option<&str>| Body { text: text.map(str::to_owned), html: html.map(str::to_owned) };
+        let fp = |b: &Body| super::body_fingerprint(b);
+        assert_eq!(fp(&body(Some("a"), Some("<p>a</p>"))), fp(&body(Some("a"), Some("<p>a</p>"))));
+        assert_ne!(fp(&body(Some("a"), None)), fp(&body(None, Some("a"))));
+        assert_ne!(fp(&body(Some("a"), Some("<p>a</p>"))), fp(&body(Some("a"), Some("<p>b</p>"))));
+        assert_ne!(fp(&body(None, None)), fp(&body(Some(""), None)));
+    }
+
     #[test]
     fn split_extension_pins_the_real_extension() {
         assert_eq!(super::split_extension("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt"), ("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", ".txt"));
@@ -1950,6 +2477,115 @@ mod tests {
         assert_eq!(
             super::sent_receipts_banner_title(&[confirmed.clone(), confirmed]),
             "Read receipts from recipients' mail clients"
+        );
+    }
+
+    #[test]
+    fn expanded_header_details_show_all_recipients_and_dedup_reply_to() {
+        let owner = overlook_core::Address::named("Jason", "jason@example.com");
+        let m = overlook_core::Message {
+            id: overlook_core::MessageId::from("m1"),
+            account_id: overlook_core::AccountId::from("acct"),
+            conversation_id: overlook_core::ConversationId::from("c1"),
+            provider_id: None,
+            from: overlook_core::Address::named("Alice Chen", "alice@example.com"),
+            to: (0..8)
+                .map(|i| overlook_core::Address::named(&format!("Recip {i}"), &format!("r{i}@example.com")))
+                .collect(),
+            cc: vec![overlook_core::Address::named("Escrow", "escrow@example.com")],
+            bcc: vec![overlook_core::Address::new(None, "audit@example.com")],
+            reply_to: Some(overlook_core::Address::named("Alice Reply", "reply@example.com")),
+            subject: "Full Header Subject".into(),
+            snippet: String::new(),
+            body: overlook_core::Body::default(),
+            date: overlook_core::tz::parse_rfc3339("2026-12-04T15:00:00Z").unwrap(),
+            is_read: true,
+            is_starred: false,
+            is_outgoing: false,
+            label_ids: std::collections::BTreeSet::new(),
+            attachments: Vec::new(),
+            rfc_message_id: None,
+            in_reply_to: None,
+            references: Vec::new(),
+            category: None,
+            is_important: false,
+            focus_override: None,
+            invitation: None,
+            read_receipt: None,
+        };
+        let details = super::MessageHeaderDetails::from_message(&m, &owner, 2, &overlook_core::tz::TimeZone::UTC);
+        assert_eq!(details.to.len(), 8);
+        assert_eq!(details.cc.len(), 1);
+        assert_eq!(details.bcc.len(), 1);
+        assert_eq!(details.reply_to.as_ref().map(|a| a.email.as_str()), Some("reply@example.com"));
+        assert_eq!(details.account.as_deref(), Some("Jason <jason@example.com>"));
+        assert!(details.full_date.contains("2026") && details.full_date.contains("UTC"), "{}", details.full_date);
+        assert_eq!(super::format_header_address(&details.from), "Alice Chen <alice@example.com>");
+        assert_eq!(super::format_header_address(&details.bcc[0]), "audit@example.com");
+
+        // Reply-To matching From is omitted; single-account hides Account row.
+        let mut same_rt = m;
+        same_rt.reply_to = Some(overlook_core::Address::named("Alice", "ALICE@example.com"));
+        let compact_acct = super::MessageHeaderDetails::from_message(&same_rt, &owner, 1, &overlook_core::tz::TimeZone::UTC);
+        assert_eq!(compact_acct.reply_to, None);
+        assert_eq!(compact_acct.account, None);
+    }
+
+    #[test]
+    fn encode_inline_image_file_allows_only_safe_raster_mimes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pixel.bin");
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        for (input, expected) in [
+            ("image/png", "data:image/png;base64,"),
+            ("IMAGE/JPEG; charset=utf-8", "data:image/jpeg;base64,"),
+            (" image/gif ; name=\"a.gif\"", "data:image/gif;base64,"),
+            ("Image/WebP", "data:image/webp;base64,"),
+            ("image/bmp", "data:image/bmp;base64,"),
+            ("image/avif", "data:image/avif;base64,"),
+        ] {
+            let encoded = super::encode_inline_image_file(&path, input)
+                .unwrap_or_else(|| panic!("expected {input} to be allowed"));
+            assert!(encoded.starts_with(expected), "{input} -> {encoded}");
+        }
+
+        for rejected in [
+            "image/svg+xml",
+            "image/svg+xml; charset=utf-8",
+            "text/html",
+            "application/javascript",
+            "",
+            "   ;charset=utf-8",
+            "image/png\" onload=\"alert(1)",
+            "image/png<script>alert(1)</script>",
+            "image/png\nX-Injected: 1",
+        ] {
+            assert_eq!(
+                super::encode_inline_image_file(&path, rejected),
+                None,
+                "expected {rejected:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_inline_image_urls_replaces_safe_urls_and_skips_unsafe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logo.png");
+        std::fs::write(&path, b"PNGDATA").unwrap();
+        let encoded = super::encode_inline_image_file(&path, "IMAGE/PNG; name=logo.png").unwrap();
+
+        let html = r#"<img src="cid:safe@img"><img src="cid:bad@img">"#.to_owned();
+        let pairs = vec![
+            ("safe@img".to_owned(), encoded.clone()),
+            ("bad@img".to_owned(), "data:image/svg+xml;base64,PHN2Zz4=".to_owned()),
+            ("bad@img".to_owned(), r#"data:image/png;base64,AAA" onerror="alert(1)"#.to_owned()),
+        ];
+        let out = super::apply_inline_image_urls(html, &pairs);
+        assert_eq!(
+            out,
+            format!(r#"<img src="{encoded}"><img src="cid:bad@img">"#)
         );
     }
 }

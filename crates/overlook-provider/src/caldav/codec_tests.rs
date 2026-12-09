@@ -129,3 +129,123 @@ fn separate_calendars_do_not_collide_and_duplicate_instances_fail() {
     )
     .is_err());
 }
+
+const ISSUE_75_FIXTURE: &str = "BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Example//CalDAV fixture//EN
+BEGIN:VEVENT
+UID:duplicate-stamp@example.invalid
+DTSTAMP:20261101T120000Z
+DTSTAMP:20261102T120000Z
+DTSTART:20261210T150000Z
+DTEND:20261210T153000Z
+SUMMARY:Example event
+END:VEVENT
+END:VCALENDAR
+";
+
+#[test]
+fn tolerates_two_dtstamp_values_in_one_event_issue_75() {
+    let events = parse(&ISSUE_75_FIXTURE.replace('\n', "\r\n"), "UTC").unwrap();
+    assert_eq!(events.len(), 1);
+    let e = &events[0];
+    assert_eq!(
+        e.ical_uid.as_deref(),
+        Some("duplicate-stamp@example.invalid")
+    );
+    assert_eq!(e.summary, "Example event");
+    let start = tz::parse_rfc3339("2026-12-10T15:00:00Z").unwrap();
+    assert_eq!(e.start, start);
+    assert_eq!(e.end, start + 30 * 60_000);
+    assert_eq!(
+        e.updated,
+        tz::parse_rfc3339("2026-11-02T12:00:00Z").unwrap()
+    );
+}
+
+#[test]
+fn duplicate_dtstamp_uses_the_latest_regardless_of_order_or_count() {
+    let latest = tz::parse_rfc3339("2026-11-03T12:00:00Z").unwrap();
+    let three = document(&event(
+        "DTSTAMP:20261102T120000Z\r\nDTSTAMP:20261103T120000Z\r\nDTSTAMP:20261101T120000Z\r\nDTSTART:20261210T150000Z",
+    ));
+    assert_eq!(parse(&three, "UTC").unwrap()[0].updated, latest);
+    let reversed = ISSUE_75_FIXTURE
+        .replace(
+            "DTSTAMP:20261101T120000Z\nDTSTAMP:20261102T120000Z",
+            "DTSTAMP:20261102T120000Z\nDTSTAMP:20261101T120000Z",
+        )
+        .replace('\n', "\r\n");
+    assert!(reversed.contains("DTSTAMP:20261102T120000Z\r\nDTSTAMP:20261101T120000Z"));
+    assert_eq!(
+        parse(&reversed, "UTC").unwrap()[0].updated,
+        tz::parse_rfc3339("2026-11-02T12:00:00Z").unwrap()
+    );
+}
+
+#[test]
+fn duplicate_dtstamp_does_not_override_last_modified() {
+    let body = document(&event(
+        "LAST-MODIFIED:20261020T080000Z\r\nDTSTAMP:20261101T120000Z\r\nDTSTAMP:20261102T120000Z\r\nDTSTART:20261210T150000Z",
+    ));
+    assert_eq!(
+        parse(&body, "UTC").unwrap()[0].updated,
+        tz::parse_rfc3339("2026-10-20T08:00:00Z").unwrap()
+    );
+}
+
+#[test]
+fn duplicate_dtstamp_with_an_invalid_value_is_still_rejected() {
+    for props in [
+        "DTSTAMP:20261101T120000Z\r\nDTSTAMP:garbage\r\nDTSTART:20261210T150000Z",
+        "DTSTAMP:20261101T120000Z\r\nDTSTAMP;TZID=Custom/Unknown:20261102T120000\r\nDTSTART:20261210T150000Z",
+    ] {
+        assert!(parse(&document(&event(props)), "UTC").is_err(), "{props}");
+    }
+}
+
+#[test]
+fn other_duplicate_properties_are_still_rejected() {
+    for props in [
+        "UID:other-uid\r\nDTSTART:20261210T150000Z",
+        "DTSTART:20261210T150000Z\r\nDTEND:20261210T153000Z\r\nDTEND:20261210T160000Z",
+        "DTSTART:20261210T150000Z\r\nLAST-MODIFIED:20261101T120000Z\r\nLAST-MODIFIED:20261102T120000Z",
+        "DTSTART:20261210T150000Z\r\nRECURRENCE-ID:20261210T150000Z\r\nRECURRENCE-ID:20261211T150000Z",
+        "DTSTART:20261210T150000Z\r\nORGANIZER:mailto:a@example.test\r\nORGANIZER:mailto:b@example.test",
+        "DTSTART:20261210T150000Z\r\nSUMMARY:One\r\nSUMMARY:Two",
+        "DTSTART:20261210T150000Z\r\nSTATUS:CONFIRMED\r\nSTATUS:TENTATIVE",
+        "DTSTART:20261210T150000Z\r\nDTEND:20261210T153000Z\r\nDURATION:PT30M",
+    ] {
+        assert!(parse(&document(&event(props)), "UTC").is_err(), "{props}");
+    }
+}
+
+#[test]
+fn last_modified_does_not_hide_malformed_duplicate_dtstamp() {
+    for second in ["garbage", ""] {
+        let props = format!(
+            "LAST-MODIFIED:20261020T080000Z\r\n\
+             DTSTAMP:20261101T120000Z\r\n\
+             DTSTAMP:{second}\r\n\
+             DTSTART:20261210T150000Z"
+        );
+        assert!(
+            matches!(
+                parse(&document(&event(&props)), "UTC"),
+                Err(super::CalDavError::InvalidResponse(_))
+            ),
+            "second DTSTAMP was {second:?}"
+        );
+    }
+}
+
+#[test]
+fn last_modified_still_ignores_one_malformed_dtstamp() {
+    let body = document(&event(
+        "LAST-MODIFIED:20261020T080000Z\r\nDTSTAMP:garbage\r\nDTSTART:20261210T150000Z",
+    ));
+    assert_eq!(
+        parse(&body, "UTC").unwrap()[0].updated,
+        tz::parse_rfc3339("2026-10-20T08:00:00Z").unwrap()
+    );
+}

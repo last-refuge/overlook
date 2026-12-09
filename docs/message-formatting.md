@@ -14,7 +14,32 @@ than blanking the body. Consent/theme changes clear previous pixels; non-inline
 attachment downloads do not reload the browser document.
 A 2x browser backing surface preserves sharp text on supported HiDPI displays.
 GPUI forwards document-relative pointer, selection and keyboard input to the live DOM;
-Chromium root scrollbars are hidden. This is not a
+Chromium root scrollbars are hidden. A document wider than the pane (by more than
+8 CSS pixels) is shrunk to fit it with CSS `zoom` on the root, measured unzoomed on
+every layout; the message header shows the percentage. Hit-testing stays in
+viewport coordinates under root zoom, but `body.scrollHeight` stays unzoomed and
+is scaled when measuring height. Overflow sized against the viewport (`width:100%`
+plus padding) grows as the zoom shrinks, so a zoom that leaves the page wider than
+scaling predicts by over half the original overflow is dropped and the page stays
+at full size. The zoom reported is the one Chromium applied, which an email's inline
+`!important` can override. Below `MIN_ZOOM` (65%) text gets too small, so the
+document stays at 65%. Whatever still overflows by more than 8 CSS pixels, at any
+zoom, is never cut off (8 pixels or less is clipped): the native body scrolls sideways (only the body, not the header), with a horizontal
+scrollbar kept at the bottom of the visible part of the body rather than the end of
+the message. The scrollbar shows while the pointer is over the body, so a mouse user
+can find it, and fades out once the pointer leaves and scrolling stops. Left and
+Right arrow keys scroll the wide messages that are on screen. The header badge says
+"the smallest size" only at 65%. Wide documents are
+captured in columns of at most 1024 CSS pixels (or the pane width, if wider),
+keyed by left and top, and only the visible columns are requested, so tile memory
+does not grow with the document's width. The engine never wants more tiles than
+both caches hold (12), nearest the middle of the visible rows first so overscan is
+cut before anything on screen, or the two would evict and recapture each other
+forever. Twelve 512-pixel rows across two columns cover about 2,500 CSS pixels of
+visible height; a taller reader scrolled across a column boundary leaves its top or
+bottom strip blank. Chromium hit-tests only inside its own
+viewport, so input scrolls it to the pointer's document point in both axes first;
+tile captures are in document coordinates whatever its scroll. This is not a
 static screenshot substitute or an external browser window. Cards, rounded links,
 background panels, stylesheet cascade, responsive rules, tables and typography
 are rendered by the browser rather than approximated by native text layout.
@@ -86,12 +111,15 @@ printing projection; it is not yet guaranteed to match the new inline surface.
 - Remote consent remains an explicit per-message choice or the global **Remote
   content** preference. The legacy persisted preference key remains compatible.
 
-Email paper defaults to white with dark text. In a dark theme, the reading pane's
-sun/moon button switches message bodies between light paper and the theme's dark
-colors. The choice is saved across messages and windows. Chromium uses the chosen
-color scheme for message HTML. In dark mode, flat white and near-black sections
-take on the theme's background, with an outline and the same padding as light
-paper. Native gutters, plain text, and loading and fallback content use matching
+Email paper defaults to white with dark text (**Light paper**). In a dark theme,
+**Settings → General → Appearance → Message body** (**Match theme**) and the reading
+pane's sun/moon button switch message bodies between light paper and the theme's dark
+colors; switching the theme in Settings (or the desktop theme, when following the system)
+re-renders open messages in the updated colors. The choice is saved across messages and
+windows.
+Chromium uses the chosen color scheme for message HTML. In dark mode, flat white and
+near-black sections take on the theme's background, with an outline and the same padding
+as light paper. Native gutters, plain text, and loading and fallback content use matching
 colors. Compose previews, reply quote previews, and Outbox previews use light
 paper. Fonts depend on installed system fonts and consent for authored remote
 fonts.
@@ -100,11 +128,61 @@ bridging is not implemented yet.
 
 ## Runtime and packaging
 
-Chromium is required for message bodies. The Arch package depends on `chromium`.
-Other installations must provide a compatible Chromium executable on PATH, or set
-`OVERLOOK_BROWSER_BIN` to its file path. A missing engine or failed sandbox is an
-explicit rendering error, never a silent switch back to lossy native rendering.
-Do not disable the sandbox to work around an installation failure.
+Formatted message bodies need a Chromium-based browser. Overlook uses the first it finds:
+
+1. `OVERLOOK_BROWSER_BIN`, if set. It must be an absolute path to an executable file. A
+   path that does not qualify is reported as missing; it is never quietly replaced by
+   another browser.
+2. On PATH: `chromium`, `chromium-browser`, `google-chrome`, `google-chrome-stable`,
+   `brave-browser`, `brave-browser-stable`, `brave`, `microsoft-edge`,
+   `microsoft-edge-stable`, `vivaldi`, `vivaldi-stable`. Only absolute PATH entries are
+   searched, and only executable files count: an empty or relative entry cannot make
+   Overlook run a same-named file from its working directory.
+3. On macOS: `Chromium`, `Google Chrome`, `Brave Browser`, `Microsoft Edge` and `Vivaldi`
+   app bundles (`<name>.app/Contents/MacOS/<name>`) in `/Applications`, then
+   `~/Applications`. Apps started from the Finder do not see shell environment variables,
+   so `OVERLOOK_BROWSER_BIN` mainly helps when Overlook is started from a terminal.
+
+Overlook runs it headless, with its own empty profile and the isolation described above.
+It never touches that browser's ordinary profile. Managed policies that a vendor build reads
+from its own system directory (for example a proxy set by an organization) can still apply;
+request interception and the resolver rules remain in force. The Arch package depends on
+`chromium`.
+
+Detection runs off the UI thread: once when a window opens, then every 30 seconds while no
+browser has been found, and whenever **Retry** is pressed. Rendering only reads the last
+result.
+
+### Explicit plain-text fallback
+
+When no browser is found, received messages stay readable, drawn natively as plain text.
+A sender's own text/plain part is shown as written. Otherwise, including when the stored
+text is only the HTML's text with its links lost, the HTML is converted again in the
+background (the text part or snippet shows meanwhile). In that conversion an http(s) or
+mailto link keeps its target after its label, as `Reset password (https://…)`, unless
+the label already shows it. Scripts, data, file and relative targets are dropped. HTML
+beyond the parser's limits (4 MiB or 50,000 tags) shows the snippet with a note that the
+message is too large to show as plain text, never a blank body. A banner on every
+message with HTML says this is a simplified view because no Chromium-based browser was
+found. It explains how to install one or set `OVERLOOK_BROWSER_BIN`, and offers **Retry**,
+which looks for a browser again and says so if there is still none. The reading pane's
+plain-text button is highlighted and disabled, with a tooltip giving the reason.
+The fallback is always announced. It is separate from the native text shown for expanded
+messages beyond the four live browser views (see above), and it never uses the lossy native
+HTML projection. Overlook does not disable the sandbox to work around an installation
+failure. Compose previews, quote previews and Outbox previews still need the browser.
+Without one, they show the missing-browser error and **Retry**.
+
+### Reading as plain text by choice
+
+**Settings → Mail → Reading → Read messages as plain text**, and the reading pane's **Show
+messages as plain text** button, show every message in a conversation (received or sent) as
+native plain text. In this mode no window keeps a browser for reading: switching it on
+releases the reading views' Chromium processes in every open window, cancels pending
+pre-renders, keeps no spare warm Chromium processes and skips background pre-rendering.
+Messages with HTML show a short note and a **Show formatted** button. Inline images are
+listed as attachments instead of being embedded. Remote content is never fetched. The
+choice is saved across messages and windows.
 
 ## Validation
 

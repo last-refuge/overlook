@@ -26,6 +26,7 @@ pub mod recipients;
 pub mod prepass;
 pub mod read_receipt;
 pub mod sanitize;
+pub mod search;
 pub mod servers;
 pub mod shortcuts;
 pub mod sidebar;

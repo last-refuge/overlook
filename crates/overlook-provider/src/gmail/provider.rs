@@ -596,9 +596,12 @@ impl MailProvider for GmailProvider {
     }
 
     fn search(&self, _account: &Account, query: &str, limit: usize) -> BoxFuture<'_, Result<Vec<ProviderId>, ProviderError>> {
-        let query = query.to_owned();
+        let translated = overlook_core::search::parse_query(query).to_gmail_query();
         Box::pin(async move {
-            let ids = self.list_ids(&query, limit)?;
+            if translated.is_empty() {
+                return Ok(Vec::new());
+            }
+            let ids = self.list_ids(&translated, limit)?;
             Ok(ids.into_iter().map(ProviderId).collect())
         })
     }

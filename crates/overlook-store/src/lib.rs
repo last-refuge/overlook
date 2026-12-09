@@ -549,10 +549,36 @@ impl Store {
     pub fn delete_label(&self, account: &AccountId, id: &LabelId, with_messages: bool) -> Result<()> {
         self.with_tx(|tx| {
             ensure_owned(tx, Owned::Label, account, [id.0.as_str()])?;
+            let track_snoozes = snooze::has_any_snoozes_tx(tx)?;
+            let had_inbox_before = if track_snoozes {
+                snooze::snapshot_snoozed_inbox_tx(tx)?
+            } else {
+                HashSet::new()
+            };
+            let affected: Vec<ConversationId> = if track_snoozes {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT DISTINCT m.conversation_id
+                     FROM messages m
+                     JOIN message_labels ml ON ml.message_id = m.id
+                     WHERE m.account_id=?1 AND ml.label_id=?2",
+                )?;
+                let rows = stmt.query_map(params![account.0, id.0], |r| Ok(ConversationId(r.get(0)?)))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            } else {
+                Vec::new()
+            };
             if with_messages {
                 tx.execute("DELETE FROM messages WHERE account_id=?1 AND id IN (SELECT message_id FROM message_labels WHERE label_id=?2)", params![account.0, id.0])?;
             }
             tx.execute("DELETE FROM labels WHERE id=?1", [&id.0])?;
+            if !affected.is_empty() {
+                let pairs: Vec<(AccountId, ConversationId)> = affected
+                    .iter()
+                    .map(|c| (account.clone(), c.clone()))
+                    .collect();
+                snooze::prune_empty_snoozes_tx(tx, &pairs)?;
+                snooze::evict_stale_snoozes_for_conversations_tx(tx, account, &affected, &had_inbox_before)?;
+            }
             Ok(())
         })
     }
@@ -588,10 +614,19 @@ impl Store {
     /// Inserts or replaces messages, including their labels and attachments.
     pub fn upsert_messages(&self, messages: &[Message]) -> Result<()> {
         self.with_tx(|tx| {
+            let track_snoozes = snooze::has_any_snoozes_tx(tx)?;
+            let had_inbox_before = if track_snoozes {
+                snooze::snapshot_snoozed_inbox_tx(tx)?
+            } else {
+                HashSet::new()
+            };
             for m in messages {
                 upsert_message_tx(tx, m)?;
             }
-            snooze::wake_snoozes_for_incoming_tx(tx, messages)?;
+            if track_snoozes {
+                snooze::wake_snoozes_for_incoming_tx(tx, messages)?;
+                snooze::evict_stale_snoozes_for_messages_tx(tx, messages, &had_inbox_before)?;
+            }
             Ok(())
         })
     }
@@ -613,6 +648,11 @@ impl Store {
         }
         self.with_tx(|tx| {
             let track_snoozes = snooze::has_any_snoozes_tx(tx)?;
+            let had_inbox_before = if track_snoozes {
+                snooze::snapshot_snoozed_inbox_tx(tx)?
+            } else {
+                HashSet::new()
+            };
             let mut merged_for_snooze: Vec<Message> = if track_snoozes {
                 Vec::with_capacity(messages.len())
             } else {
@@ -693,6 +733,7 @@ impl Store {
             }
             if track_snoozes {
                 snooze::wake_snoozes_for_incoming_tx(tx, &merged_for_snooze)?;
+                snooze::evict_stale_snoozes_for_messages_tx(tx, &merged_for_snooze, &had_inbox_before)?;
             }
             Ok(())
         })
@@ -1819,18 +1860,47 @@ impl Store {
 
     // ------------------------------------------------------------------- search
 
-    /// Full-text search over downloaded mail. Returns matching message ids, best first.
+    /// Full-text and structured filter search over downloaded mail. Returns matching message
+    /// ids, best/newest first.
     pub fn search(&self, account: &AccountId, query: &str) -> Result<Vec<MessageId>> {
-        let fts = fts_query(query);
-        if fts.is_empty() {
+        self.search_at(account, query, overlook_core::time::now())
+    }
+
+    /// Deterministic version of [`Self::search`] using `now_ms` for relative date filters.
+    pub fn search_at(&self, account: &AccountId, query: &str, now_ms: Timestamp) -> Result<Vec<MessageId>> {
+        let parsed = overlook_core::search::parse_query(query);
+        if parsed.is_empty() {
             return Ok(Vec::new());
         }
+        if parsed.is_plain_positive_text_only() {
+            let fts = fts_query(query);
+            if fts.is_empty() {
+                return Ok(Vec::new());
+            }
+            return self.with_read(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT m.id FROM messages_fts f JOIN messages m ON m.rowid = f.rowid
+                     WHERE messages_fts MATCH ?1 AND m.account_id = ?2 ORDER BY rank LIMIT 500",
+                )?;
+                let rows = stmt.query_map(params![fts, account.0], |r| Ok(MessageId(r.get(0)?)))?;
+                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            });
+        }
         self.with_read(|c| {
-            let mut stmt = c.prepare(
-                "SELECT m.id FROM messages_fts f JOIN messages m ON m.rowid = f.rowid
-                 WHERE messages_fts MATCH ?1 AND m.account_id = ?2 ORDER BY rank LIMIT 500",
-            )?;
-            let rows = stmt.query_map(params![fts, account.0], |r| Ok(MessageId(r.get(0)?)))?;
+            let owner_email: String = c
+                .query_row("SELECT email FROM accounts WHERE id=?1", [&account.0], |r| r.get(0))
+                .optional()?
+                .unwrap_or_default();
+            let Some((where_sql, bind_values)) =
+                build_structured_search_sql(&account.0, &owner_email, &parsed, now_ms)
+            else {
+                return Ok(Vec::new());
+            };
+            let sql = format!(
+                "SELECT m.id FROM messages m WHERE m.account_id = ?1 AND ({where_sql}) ORDER BY m.date DESC LIMIT 500"
+            );
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(bind_values), |r| Ok(MessageId(r.get(0)?)))?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })
     }
@@ -2186,6 +2256,243 @@ fn fts_query(input: &str) -> String {
         .map(|w| format!("\"{w}\"*"))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn fts_term_expr(term: &overlook_core::search::SearchTextTerm) -> String {
+    if term.quoted {
+        let clean = term.value.replace(['"', '\0'], "");
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("\"{trimmed}\"")
+        }
+    } else {
+        fts_query(&term.value)
+    }
+}
+
+fn resolve_person_like(pattern: &str, owner_email: &str) -> String {
+    let resolved = if pattern == "me" && !owner_email.is_empty() {
+        owner_email.to_ascii_lowercase()
+    } else {
+        pattern.to_owned()
+    };
+    format!("%{}%", escape_like(&resolved))
+}
+
+fn build_structured_search_sql(
+    account_id: &str,
+    owner_email: &str,
+    parsed: &overlook_core::search::ParsedSearchQuery,
+    now_ms: Timestamp,
+) -> Option<(String, Vec<rusqlite::types::Value>)> {
+    use overlook_core::search::{
+        resolve_date_range, resolve_relative_duration_ms, HasFilter, IsFilter, SearchFilter,
+    };
+    use rusqlite::types::Value;
+
+    let mut params: Vec<Value> = vec![Value::Text(account_id.to_owned())];
+    let mut push_param = |v: Value| -> usize {
+        params.push(v);
+        params.len()
+    };
+
+    let mut branch_sqls: Vec<String> = Vec::new();
+    for branch in &parsed.branches {
+        if branch.is_empty() {
+            continue;
+        }
+        let mut clauses: Vec<String> = Vec::new();
+        let mut positive_fts: Vec<String> = Vec::new();
+        for term in &branch.terms {
+            let expr = fts_term_expr(term);
+            if expr.is_empty() {
+                continue;
+            }
+            if term.negated {
+                let p = push_param(Value::Text(expr));
+                clauses.push(format!(
+                    "m.rowid NOT IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?{p})"
+                ));
+            } else {
+                positive_fts.push(expr);
+            }
+        }
+        if !positive_fts.is_empty() {
+            let p = push_param(Value::Text(positive_fts.join(" ")));
+            clauses.push(format!(
+                "m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?{p})"
+            ));
+        }
+
+        for pred in &branch.filters {
+            let inner: Option<String> = match &pred.filter {
+                SearchFilter::From { pattern, .. } => {
+                    let like = resolve_person_like(pattern, owner_email);
+                    let p = push_param(Value::Text(like));
+                    Some(format!(
+                        "(lower(COALESCE(json_extract(m.from_json, '$.email'), '')) LIKE ?{p} ESCAPE '\\' OR lower(COALESCE(json_extract(m.from_json, '$.name'), '')) LIKE ?{p} ESCAPE '\\')"
+                    ))
+                }
+                SearchFilter::To { pattern, .. } => {
+                    let like = resolve_person_like(pattern, owner_email);
+                    let p = push_param(Value::Text(like));
+                    Some(format!(
+                        "EXISTS (SELECT 1 FROM json_each(m.to_json) je WHERE lower(COALESCE(json_extract(je.value, '$.email'), '')) LIKE ?{p} ESCAPE '\\' OR lower(COALESCE(json_extract(je.value, '$.name'), '')) LIKE ?{p} ESCAPE '\\')"
+                    ))
+                }
+                SearchFilter::Cc { pattern, .. } => {
+                    let like = resolve_person_like(pattern, owner_email);
+                    let p = push_param(Value::Text(like));
+                    Some(format!(
+                        "EXISTS (SELECT 1 FROM json_each(m.cc_json) je WHERE lower(COALESCE(json_extract(je.value, '$.email'), '')) LIKE ?{p} ESCAPE '\\' OR lower(COALESCE(json_extract(je.value, '$.name'), '')) LIKE ?{p} ESCAPE '\\')"
+                    ))
+                }
+                SearchFilter::Bcc { pattern, .. } => {
+                    let like = resolve_person_like(pattern, owner_email);
+                    let p = push_param(Value::Text(like));
+                    Some(format!(
+                        "EXISTS (SELECT 1 FROM json_each(m.bcc_json) je WHERE lower(COALESCE(json_extract(je.value, '$.email'), '')) LIKE ?{p} ESCAPE '\\' OR lower(COALESCE(json_extract(je.value, '$.name'), '')) LIKE ?{p} ESCAPE '\\')"
+                    ))
+                }
+                SearchFilter::Participant { pattern, .. } => {
+                    let like = resolve_person_like(pattern, owner_email);
+                    let p = push_param(Value::Text(like));
+                    Some(format!(
+                        "(lower(COALESCE(json_extract(m.from_json, '$.email'), '')) LIKE ?{p} ESCAPE '\\' \
+                         OR lower(COALESCE(json_extract(m.from_json, '$.name'), '')) LIKE ?{p} ESCAPE '\\' \
+                         OR EXISTS (SELECT 1 FROM json_each(m.to_json) je WHERE lower(COALESCE(json_extract(je.value, '$.email'), '')) LIKE ?{p} ESCAPE '\\' OR lower(COALESCE(json_extract(je.value, '$.name'), '')) LIKE ?{p} ESCAPE '\\') \
+                         OR EXISTS (SELECT 1 FROM json_each(m.cc_json) je WHERE lower(COALESCE(json_extract(je.value, '$.email'), '')) LIKE ?{p} ESCAPE '\\' OR lower(COALESCE(json_extract(je.value, '$.name'), '')) LIKE ?{p} ESCAPE '\\') \
+                         OR EXISTS (SELECT 1 FROM json_each(m.bcc_json) je WHERE lower(COALESCE(json_extract(je.value, '$.email'), '')) LIKE ?{p} ESCAPE '\\' OR lower(COALESCE(json_extract(je.value, '$.name'), '')) LIKE ?{p} ESCAPE '\\'))"
+                    ))
+                }
+                SearchFilter::Subject { pattern, .. } => {
+                    let p = push_param(Value::Text(format!("%{}%", escape_like(pattern))));
+                    Some(format!("lower(m.subject) LIKE ?{p} ESCAPE '\\'"))
+                }
+                SearchFilter::Filename { pattern, .. } => {
+                    let p = push_param(Value::Text(format!("%{}%", escape_like(pattern))));
+                    Some(format!(
+                        "EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id AND lower(a.filename) LIKE ?{p} ESCAPE '\\')"
+                    ))
+                }
+                SearchFilter::Has { kind, .. } => Some(match kind {
+                    HasFilter::Attachment => {
+                        "EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id AND (a.content_id IS NULL OR lower(trim(CASE WHEN instr(a.mime_type, ';') > 0 THEN substr(a.mime_type, 1, instr(a.mime_type, ';') - 1) ELSE a.mime_type END)) NOT IN ('image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp', 'image/avif')))".to_owned()
+                    }
+                    HasFilter::Star => "m.is_starred = 1".to_owned(),
+                    HasFilter::Invite => "m.invitation_json IS NOT NULL".to_owned(),
+                }),
+                SearchFilter::Is { kind, .. } => Some(match kind {
+                    IsFilter::Unread => "m.is_read = 0".to_owned(),
+                    IsFilter::Read => "m.is_read = 1".to_owned(),
+                    IsFilter::Starred => "m.is_starred = 1".to_owned(),
+                    IsFilter::Important => "m.is_important = 1".to_owned(),
+                    IsFilter::Sent => {
+                        "(m.is_outgoing = 1 OR EXISTS (SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id AND lower(l.kind) = 'sent'))"
+                            .to_owned()
+                    }
+                    IsFilter::Snoozed => {
+                        "EXISTS (SELECT 1 FROM conversation_snoozes cs WHERE cs.account_id = m.account_id AND cs.conversation_id = m.conversation_id)"
+                            .to_owned()
+                    }
+                }),
+                SearchFilter::In { mailbox, .. } => Some(match mailbox.as_str() {
+                    "anywhere" | "all" => "1=1".to_owned(),
+                    "starred" => "m.is_starred = 1".to_owned(),
+                    "snoozed" => {
+                        "EXISTS (SELECT 1 FROM conversation_snoozes cs WHERE cs.account_id = m.account_id AND cs.conversation_id = m.conversation_id)"
+                            .to_owned()
+                    }
+                    "inbox" => {
+                        "(EXISTS (SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id AND lower(l.kind) = 'inbox') \
+                         AND NOT EXISTS (SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id AND lower(l.kind) = 'trash') \
+                         AND NOT EXISTS (SELECT 1 FROM conversation_snoozes cs WHERE cs.account_id = m.account_id AND cs.conversation_id = m.conversation_id))"
+                            .to_owned()
+                    }
+                    "sent" => {
+                        "(EXISTS (SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id AND lower(l.kind) = 'sent') \
+                         AND NOT EXISTS (SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id AND lower(l.kind) = 'trash'))"
+                            .to_owned()
+                    }
+                    "drafts" => {
+                        "(EXISTS (SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id AND lower(l.kind) = 'drafts') \
+                         AND NOT EXISTS (SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id AND lower(l.kind) = 'trash'))"
+                            .to_owned()
+                    }
+                    "trash" => {
+                        "EXISTS (SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id AND lower(l.kind) = 'trash')"
+                            .to_owned()
+                    }
+                    "spam" => {
+                        "EXISTS (SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id AND lower(l.kind) = 'spam')"
+                            .to_owned()
+                    }
+                    "archive" => {
+                        "(NOT EXISTS (SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id AND lower(l.kind) IN ('trash', 'spam', 'drafts')) \
+                         AND CASE \
+                             WHEN EXISTS (SELECT 1 FROM labels al WHERE al.account_id = m.account_id AND lower(al.kind) = 'archive' AND al.provider_id IS NOT NULL) \
+                             THEN (EXISTS (SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id AND lower(l.kind) = 'archive' AND l.provider_id IS NOT NULL) \
+                                   OR NOT EXISTS (SELECT 1 FROM message_labels ml WHERE ml.message_id = m.id)) \
+                             ELSE NOT EXISTS (SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id AND lower(l.kind) IN ('inbox', 'sent')) \
+                         END)"
+                            .to_owned()
+                    }
+                    other => {
+                        let p_exact = push_param(Value::Text(other.to_owned()));
+                        let p_like = push_param(Value::Text(format!("%{}%", escape_like(other))));
+                        format!(
+                            "EXISTS (SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id AND lower(l.kind) = 'user' AND (lower(l.name) = ?{p_exact} OR lower(l.name) LIKE ?{p_like} ESCAPE '\\'))"
+                        )
+                    }
+                }),
+                SearchFilter::After { raw } => resolve_date_range(raw, now_ms).map(|(start, _)| {
+                    let p = push_param(Value::Integer(start));
+                    format!("m.date >= ?{p}")
+                }),
+                SearchFilter::Before { raw } => resolve_date_range(raw, now_ms).map(|(start, _)| {
+                    let p = push_param(Value::Integer(start));
+                    format!("m.date < ?{p}")
+                }),
+                SearchFilter::On { raw } => resolve_date_range(raw, now_ms).map(|(start, end)| {
+                    let p_start = push_param(Value::Integer(start));
+                    let p_end = push_param(Value::Integer(end));
+                    format!("(m.date >= ?{p_start} AND m.date < ?{p_end})")
+                }),
+                SearchFilter::NewerThan { raw } => resolve_relative_duration_ms(raw).map(|dur| {
+                    let p = push_param(Value::Integer(now_ms.saturating_sub(dur)));
+                    format!("m.date >= ?{p}")
+                }),
+                SearchFilter::OlderThan { raw } => resolve_relative_duration_ms(raw).map(|dur| {
+                    let p = push_param(Value::Integer(now_ms.saturating_sub(dur)));
+                    format!("m.date < ?{p}")
+                }),
+                SearchFilter::Larger { bytes, .. } => {
+                    let p = push_param(Value::Integer((*bytes).min(i64::MAX as u64) as i64));
+                    Some(format!(
+                        "(COALESCE((SELECT COALESCE(length(b.body_text), 0) + COALESCE(length(b.body_html), 0) FROM message_bodies b WHERE b.message_id = m.id), 0) + COALESCE((SELECT SUM(a.size_bytes) FROM attachments a WHERE a.message_id = m.id), 0)) >= ?{p}"
+                    ))
+                }
+                SearchFilter::Smaller { bytes, .. } => {
+                    let p = push_param(Value::Integer((*bytes).min(i64::MAX as u64) as i64));
+                    Some(format!(
+                        "(COALESCE((SELECT COALESCE(length(b.body_text), 0) + COALESCE(length(b.body_html), 0) FROM message_bodies b WHERE b.message_id = m.id), 0) + COALESCE((SELECT SUM(a.size_bytes) FROM attachments a WHERE a.message_id = m.id), 0)) <= ?{p}"
+                    ))
+                }
+            };
+            clauses.push(match inner {
+                Some(sql) if pred.negated => format!("NOT ({sql})"),
+                Some(sql) => sql,
+                None => "0".to_owned(),
+            });
+        }
+        if !clauses.is_empty() {
+            branch_sqls.push(format!("({})", clauses.join(" AND ")));
+        }
+    }
+
+    (!branch_sqls.is_empty()).then(|| (branch_sqls.join(" OR "), params))
 }
 
 fn row_to_label(r: &Row<'_>) -> rusqlite::Result<Label> {
@@ -3876,6 +4183,113 @@ mod tests {
     }
 
     #[test]
+    fn structured_search_filters_compound_negation_and_or() {
+        let store = Store::open_in_memory().unwrap();
+        seeded(&store);
+        let acct = AccountId::from("acct-1");
+
+        let mut closing = message("m-closing", "Closing Disclosure Q4", "Please wire on Monday.", &["label-inbox"]);
+        closing.from = Address::named("Jason", "jason@example.com");
+        closing.to = vec![Address::named("Howard Rouse", "howard.rouse@mortgageautomator.com")];
+        closing.cc = vec![Address::named("Escrow Team", "escrow@mortgageautomator.com")];
+        closing.bcc = vec![Address::new(None, "compliance@example.com")];
+        closing.is_read = false;
+        closing.is_starred = true;
+        closing.is_outgoing = true;
+        closing.date = overlook_core::tz::parse_rfc3339("2026-12-03T18:00:00Z").unwrap();
+        closing.attachments = vec![Attachment {
+            id: AttachmentId::from("att-pdf"),
+            message_id: MessageId::from("m-closing"),
+            filename: "closing_statement_100%.pdf".into(),
+            mime_type: "application/pdf".into(),
+            size_bytes: 2 * 1024 * 1024,
+            local_path: None,
+            provider_id: None,
+            content_id: None,
+        }];
+
+        let mut archived_inline = message("m-inline", "Weekly Update", "Only an inline signature graphic.", &[]);
+        archived_inline.from = Address::named("Howard Rouse", "howard.rouse@mortgageautomator.com");
+        archived_inline.to = vec![Address::named("Jason", "jason@example.com")];
+        archived_inline.is_read = true;
+        archived_inline.date = overlook_core::tz::parse_rfc3339("2026-11-10T10:00:00Z").unwrap();
+        archived_inline.attachments = vec![Attachment {
+            id: AttachmentId::from("att-cid"),
+            message_id: MessageId::from("m-inline"),
+            filename: "logo.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 1200,
+            local_path: None,
+            provider_id: None,
+            content_id: Some("cid-logo".into()),
+        }];
+
+        store.upsert_messages(&[closing, archived_inline]).unwrap();
+
+        let now_ms = overlook_core::tz::parse_rfc3339("2026-12-04T12:00:00Z").unwrap();
+        assert_eq!(
+            store.search_at(&acct, "to:howard.rouse@mortgageautomator.com", now_ms).unwrap(),
+            vec![MessageId::from("m-closing")]
+        );
+        assert_eq!(
+            store.search_at(&acct, "participant:howard.rouse@mortgageautomator.com", now_ms).unwrap(),
+            vec![MessageId::from("m-closing"), MessageId::from("m-inline")]
+        );
+        assert_eq!(
+            store.search_at(&acct, "cc:escrow bcc:compliance is:unread is:starred", now_ms).unwrap(),
+            vec![MessageId::from("m-closing")]
+        );
+        assert_eq!(
+            store.search_at(&acct, "from:me", now_ms).unwrap(),
+            vec![MessageId::from("m-closing")]
+        );
+        assert_eq!(
+            store.search_at(&acct, "in:archive to:me", now_ms).unwrap(),
+            vec![MessageId::from("m-inline")]
+        );
+        // `has:attachment` ignores inline CID images.
+        assert_eq!(
+            store.search_at(&acct, "has:attachment", now_ms).unwrap(),
+            vec![MessageId::from("m-closing")]
+        );
+        // LIKE wildcard characters `%` and `_` in filename match literally rather than acting as wildcards.
+        assert_eq!(
+            store.search_at(&acct, "filename:100%", now_ms).unwrap(),
+            vec![MessageId::from("m-closing")]
+        );
+        assert!(store.search_at(&acct, "filename:1000", now_ms).unwrap().is_empty());
+
+        // Compound + size + relative date + quoted phrase + negation.
+        assert_eq!(
+            store
+                .search_at(
+                    &acct,
+                    "to:howard.rouse@mortgageautomator.com has:attachment subject:\"Closing Disclosure\" larger:1m newer_than:7d -wire",
+                    now_ms
+                )
+                .unwrap(),
+            Vec::<MessageId>::new()
+        );
+        assert_eq!(
+            store
+                .search_at(
+                    &acct,
+                    "to:howard.rouse@mortgageautomator.com has:attachment subject:\"Closing Disclosure\" larger:1m newer_than:7d \"wire on\"",
+                    now_ms
+                )
+                .unwrap(),
+            vec![MessageId::from("m-closing")]
+        );
+        // `in:archive` and `OR`.
+        assert_eq!(
+            store
+                .search_at(&acct, "in:archive OR bcc:compliance", now_ms)
+                .unwrap(),
+            vec![MessageId::from("m-closing"), MessageId::from("m-inline")]
+        );
+    }
+
+    #[test]
     fn settings_round_trip_and_recipients() {
         let store = Store::open_in_memory().unwrap();
         seeded(&store);
@@ -4746,6 +5160,272 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "receipts must stay isolated per account"
+        );
+    }
+
+    #[test]
+    fn mcp_mail_cache_search_handles_empty_whitespace_and_quote_only_queries() {
+        let store = Store::open_in_memory().unwrap();
+        seeded(&store);
+        let acct = AccountId::from("acct-1");
+        for q in ["", "   ", "\"\"", "\"   \"", "\0", "\"\0\""] {
+            let res = store
+                .mcp_mail_cache_search(&acct, None, None, None, McpMailSelection::Search(q))
+                .expect("empty/quote-only query must not trigger fts5 syntax error");
+            assert!(res.messages.is_empty(), "query {q:?} must return no hits");
+            assert_eq!(res.coverage.messages_indexed, 2);
+        }
+    }
+
+    #[test]
+    fn search_at_handles_invalid_negated_dates_and_exact_in_filters() {
+        let store = Store::open_in_memory().unwrap();
+        seeded(&store);
+        let acct = AccountId::from("acct-1");
+        store
+            .replace_labels(
+                &acct,
+                &[
+                    label(LabelKind::Inbox, "Inbox"),
+                    label(LabelKind::Sent, "Sent"),
+                    label(LabelKind::Trash, "Trash"),
+                    label(LabelKind::Spam, "Spam"),
+                    label(LabelKind::Drafts, "Drafts"),
+                    Label {
+                        id: LabelId::from("label-consent"),
+                        account_id: acct.clone(),
+                        kind: LabelKind::User,
+                        name: "Consent".into(),
+                        provider_id: None,
+                        color: None,
+                        sort_order: 10,
+                    },
+                    Label {
+                        id: LabelId::from("label-not-spam"),
+                        account_id: acct.clone(),
+                        kind: LabelKind::User,
+                        name: "Not Spam".into(),
+                        provider_id: None,
+                        color: None,
+                        sort_order: 11,
+                    },
+                    Label {
+                        id: LabelId::from("label-inbox-backup"),
+                        account_id: acct.clone(),
+                        kind: LabelKind::User,
+                        name: "Inbox Backup".into(),
+                        provider_id: None,
+                        color: None,
+                        sort_order: 12,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let m_consent = message("m-consent", "Consent form", "Signed", &["label-consent"]);
+        let m_not_spam = message("m-not-spam", "Legit", "Not junk", &["label-not-spam"]);
+        let m_inbox_backup = message("m-backup", "Backup", "Copy", &["label-inbox-backup"]);
+        let m_sent_only = message("m-sent-only", "Sent note", "Sent body", &["label-sent"]);
+        store
+            .upsert_messages(&[m_consent, m_not_spam, m_inbox_backup, m_sent_only])
+            .unwrap();
+
+        let now_ms = overlook_core::tz::parse_rfc3339("2026-12-04T12:00:00Z").unwrap();
+        for q in [
+            "-after:bogus",
+            "-before:notadate",
+            "-on:garbage",
+            "-newer_than:bogus",
+            "-older_than:7日",
+        ] {
+            assert!(
+                store.search_at(&acct, q, now_ms).unwrap().is_empty(),
+                "{q} must match nothing"
+            );
+        }
+
+        // Exact system-label matching avoids loose substring matches on user labels.
+        assert_eq!(
+            store.search_at(&acct, "in:sent", now_ms).unwrap(),
+            vec![MessageId::from("m-sent-only")]
+        );
+        assert!(store.search_at(&acct, "in:spam", now_ms).unwrap().is_empty());
+        let inbox_hits = store.search_at(&acct, "in:inbox", now_ms).unwrap();
+        assert!(!inbox_hits.contains(&MessageId::from("m-backup")));
+        assert!(inbox_hits.contains(&MessageId::from("m1")));
+
+        // Snoozed conversations are excluded from in:inbox.
+        store
+            .snooze_conversation_at(&acct, &ConversationId::from("conv-m1"), now_ms + 100_000, now_ms)
+            .unwrap();
+        let inbox_after_snooze = store.search_at(&acct, "in:inbox", now_ms).unwrap();
+        assert!(!inbox_after_snooze.contains(&MessageId::from("m1")));
+        assert!(inbox_after_snooze.contains(&MessageId::from("m2")));
+
+        // `in:archive` excludes Sent-only mail; includes user-labeled non-Inbox/Sent on Gmail;
+        // excludes user-labeled mail when a dedicated provider-backed Archive folder exists.
+        let gmail_archive = store.search_at(&acct, "in:archive", now_ms).unwrap();
+        assert!(!gmail_archive.contains(&MessageId::from("m-sent-only")));
+        assert!(gmail_archive.contains(&MessageId::from("m-consent")));
+
+        store
+            .upsert_label(&Label {
+                id: LabelId::from("label-archive"),
+                account_id: acct.clone(),
+                kind: LabelKind::Archive,
+                name: "Archive".into(),
+                provider_id: Some(ProviderId::from("Archive")),
+                color: None,
+                sort_order: 5,
+            })
+            .unwrap();
+        let m_imap_arch = message("m-imap-arch", "Archived item", "Body", &["label-archive"]);
+        store.upsert_messages(&[m_imap_arch]).unwrap();
+        assert_eq!(
+            store.search_at(&acct, "in:archive", now_ms).unwrap(),
+            vec![MessageId::from("m-imap-arch")]
+        );
+    }
+
+    #[test]
+    fn conversations_matching_including_excludes_unmatched_trashed_messages() {
+        let store = Store::open_in_memory().unwrap();
+        seeded(&store);
+        let acct = AccountId::from("acct-1");
+
+        let mut kept = message("t-kept", "Quarterly plan", "Keep this", &["label-inbox"]);
+        kept.conversation_id = ConversationId::from("conv-mixed");
+        kept.date = 1_000_000;
+        kept.is_read = true;
+
+        let mut trashed = message("t-trashed", "Trashed update", "Should stay hidden", &["label-trash"]);
+        trashed.conversation_id = ConversationId::from("conv-mixed");
+        trashed.date = 2_000_000;
+        trashed.is_read = false;
+        trashed.attachments = vec![Attachment {
+            id: AttachmentId::from("att-trash"),
+            message_id: MessageId::from("t-trashed"),
+            filename: "secret.pdf".into(),
+            mime_type: "application/pdf".into(),
+            size_bytes: 512,
+            local_path: None,
+            provider_id: None,
+            content_id: None,
+        }];
+
+        store.upsert_messages(&[kept, trashed]).unwrap();
+        let index = store.mail_index(&acct).unwrap();
+
+        // Only `t-kept` matched: `t-trashed` must not leak date/subject/unread/attachment.
+        let hits: BTreeSet<MessageId> = [MessageId::from("t-kept")].into_iter().collect();
+        let all = index.conversations_matching_including(&hits, "jason@example.com", ListFilter::All, None);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].latest, 1_000_000);
+        assert_eq!(all[0].subject, "Quarterly plan");
+        assert!(!all[0].is_unread());
+        assert!(!all[0].has_attachments);
+        assert!(all[0].attachment_names.is_empty());
+        assert!(index
+            .conversations_matching_including(&hits, "jason@example.com", ListFilter::Unread, None)
+            .is_empty());
+        assert!(index
+            .conversations_matching_including(&hits, "jason@example.com", ListFilter::Attachments, None)
+            .is_empty());
+
+        // When the trashed message itself matched, it IS included.
+        let trash_hits: BTreeSet<MessageId> = [MessageId::from("t-trashed")].into_iter().collect();
+        let matched_trash = index.conversations_matching_including(&trash_hits, "jason@example.com", ListFilter::Attachments, None);
+        assert_eq!(matched_trash.len(), 1);
+        assert_eq!(matched_trash[0].latest, 2_000_000);
+        assert!(matched_trash[0].is_unread());
+    }
+
+    #[test]
+    fn remote_sync_and_delete_label_evict_stale_snoozes() {
+        let store = Store::open_in_memory().unwrap();
+        seeded(&store);
+        let acct = AccountId::from("acct-1");
+        store
+            .upsert_label(&Label {
+                id: LabelId::from("label-archive"),
+                account_id: acct.clone(),
+                kind: LabelKind::Archive,
+                name: "Archive".into(),
+                provider_id: Some(ProviderId::from("Archive")),
+                color: None,
+                sort_order: 4,
+            })
+            .unwrap();
+        store
+            .upsert_label(&Label {
+                id: LabelId::from("label-spam"),
+                account_id: acct.clone(),
+                kind: LabelKind::Spam,
+                name: "Spam".into(),
+                provider_id: Some(ProviderId::from("SPAM")),
+                color: None,
+                sort_order: 5,
+            })
+            .unwrap();
+
+        let mk = |id: &str, conv: &str, labels: &[&str]| {
+            let mut m = message(id, "Subject", "Body", labels);
+            m.conversation_id = ConversationId::from(conv);
+            m
+        };
+        let m_arch = mk("s-arch", "c-arch", &["label-inbox"]);
+        let m_imap = mk("s-imap", "c-imap", &["label-inbox"]);
+        let m_trash = mk("s-trash", "c-trash", &["label-inbox"]);
+        let m_spam = mk("s-spam", "c-spam", &["label-inbox"]);
+        let m_del = mk("s-del", "c-del", &["label-inbox", "label-user"]);
+        store
+            .upsert_messages(&[
+                m_arch.clone(),
+                m_imap.clone(),
+                m_trash.clone(),
+                m_spam.clone(),
+                m_del.clone(),
+            ])
+            .unwrap();
+
+        for conv in ["c-arch", "c-imap", "c-trash", "c-spam", "c-del"] {
+            store
+                .snooze_conversation_at(&acct, &ConversationId::from(conv), 90_000, 1_000)
+                .unwrap();
+        }
+
+        // Remote sync moves conversations out of Inbox / into Archive, Trash, and Spam.
+        let mut r_arch = m_arch;
+        r_arch.label_ids.clear();
+        let mut r_imap = m_imap;
+        r_imap.label_ids = [LabelId::from("label-archive")].into_iter().collect();
+        let mut r_trash = m_trash;
+        r_trash.label_ids = [LabelId::from("label-trash")].into_iter().collect();
+        let mut r_spam = m_spam;
+        r_spam.label_ids = [LabelId::from("label-spam")].into_iter().collect();
+
+        store
+            .merge_remote_messages(&[r_arch, r_imap, r_trash, r_spam], &BTreeSet::new())
+            .unwrap();
+
+        for conv in ["c-arch", "c-imap", "c-trash", "c-spam"] {
+            assert!(
+                store.snooze_for(&acct, &ConversationId::from(conv)).unwrap().is_none(),
+                "stale snooze for {conv} must be evicted on remote sync"
+            );
+        }
+        assert!(
+            store.snooze_for(&acct, &ConversationId::from("c-del")).unwrap().is_some(),
+            "untouched snooze must remain"
+        );
+
+        // Deleting a folder with_messages=true must also evict snoozes for conversations deleted with it.
+        store
+            .delete_label(&acct, &LabelId::from("label-user"), true)
+            .unwrap();
+        assert!(
+            store.snooze_for(&acct, &ConversationId::from("c-del")).unwrap().is_none(),
+            "delete_label(..., true) must evict stale snooze"
         );
     }
 }

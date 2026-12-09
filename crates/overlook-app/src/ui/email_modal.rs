@@ -688,6 +688,13 @@ impl MailWindow {
                 {
                     return;
                 }
+                if let Some(step) = super::reader::sideways_step(&stroke.key) {
+                    if this.scroll_bodies_sideways(step, cx) {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 let old = this.reader_scroll.offset();
                 let page = this.reader_scroll.bounds().size.height * 0.9;
                 let next = match stroke.key.as_str() {
@@ -695,8 +702,8 @@ impl MailWindow {
                     "pagedown" => old.y - page,
                     "home" => px(0.),
                     "end" => -this.reader_scroll.max_offset().y,
-                    "up" => old.y + px(40.),
-                    "down" => old.y - px(40.),
+                    "up" => old.y + super::reader::ARROW_STEP,
+                    "down" => old.y - super::reader::ARROW_STEP,
                     _ => return,
                 };
                 this.reader_scroll.set_offset(point(

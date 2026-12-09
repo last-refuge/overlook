@@ -338,6 +338,7 @@ impl MailWindow {
         overlook_core::tz::set_clock_24h(self.prefs.clock_24h);
         crate::notify::set_mirror(self.prefs.omarchy_notifications);
         crate::lifecycle::set_keep_running(self.prefs.keep_running);
+        crate::browser_engine::set_plain_text_only(self.prefs.prefer_plain_text);
         if crate::theme::current_fonts(cx) != self.prefs.fonts {
             crate::theme::apply_fonts(&self.prefs.fonts, cx);
         }
@@ -1323,6 +1324,15 @@ impl MailWindow {
                     )),
             )
             .child(setting_row(
+                "Message body",
+                "In a dark theme, keep message bodies on light paper or match the theme's colors. Light themes always use light paper.",
+                choice(&[("Light paper", false), ("Match theme", true)], prefs.dark_message_body, cx, |this, v, _w, cx| {
+                    this.prefs.dark_message_body = v;
+                    this.save_prefs(cx);
+                    cx.notify();
+                }),
+            ))
+            .child(setting_row(
                 "Density",
                 "Compact fits more messages on screen.",
                 choice(&[("Comfortable", Density::Comfortable), ("Compact", Density::Compact)], self.density, cx, |this, v, _w, cx| {
@@ -1791,6 +1801,15 @@ impl MailWindow {
                     this.prefs.mark_as_read = v;
                     this.save_prefs(cx);
                 }),
+            ))
+            .child(setting_row(
+                "Read messages as plain text",
+                "Show the plain-text version of each message without starting a browser engine. Formatting and images are not shown.",
+                Switch::new("pref-plain-text").checked(prefs.prefer_plain_text).on_click(cx.listener(|this, checked: &bool, _w, cx| {
+                    if this.prefs.prefer_plain_text != *checked {
+                        this.toggle_plain_text(cx);
+                    }
+                })).into_any_element(),
             ))
             .child(setting_row(
                 "Remote content",
@@ -2491,6 +2510,7 @@ pub(crate) static SETTINGS_INDEX: &[SettingEntry] = &[
     entry(AC, "Sign out", "Sign out of this account", "Deletes the stored sign-in.", "log out logout revoke keyring"),
     entry(AC, "Remove", "Remove this account from this device", "Deletes downloaded mail, events, drafts, and stored sign-in.", "delete account"),
     entry(GE, "Appearance", "Theme", "Follow system picks Light or Dark from your desktop setting.", "dark light mode appearance colors omarchy"),
+    entry(GE, "Appearance", "Message body", "In a dark theme, keep message bodies on light paper or match the theme's colors.", "email paper dark light colors reading"),
     entry(GE, "Appearance", "Density", "Compact fits more messages on screen.", "compact comfortable spacing"),
     entry(GE, "Appearance", "Reading pane", "On the right or below the list.", "layout preview pane bottom right"),
     entry(GE, "Appearance", "Fonts and text size", "Customize fonts and text sizes across Overlook.", "typography typeface font size zoom scale"),
@@ -2523,6 +2543,7 @@ pub(crate) static SETTINGS_INDEX: &[SettingEntry] = &[
     entry(MA, "Layout", "Sender pictures", "Show initials next to each conversation.", "avatars initials photos"),
     entry(MA, "Layout", "Message preview text", "Show the first line of each conversation in the list.", "snippet preview"),
     entry(MA, "Reading", "Mark as read", "When a conversation is opened in the reading pane.", "unread read"),
+    entry(MA, "Reading", "Read messages as plain text", "Show the plain-text version of each message without starting a browser engine.", "plain text html formatting chromium browser simple"),
     entry(MA, "Reading", "Remote content", "Remote images and fonts can reveal when you open a message.", "images privacy tracking block load"),
     entry(MA, "Compose and reply", "Undo send", "A sent message waits this long in the Outbox before it leaves.", "delay outbox cancel"),
     entry(MA, "Compose and reply", "Default reply", "What the reply box and Ctrl R do.", "reply all"),

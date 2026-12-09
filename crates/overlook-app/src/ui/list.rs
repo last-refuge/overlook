@@ -119,7 +119,7 @@ impl MailWindow {
     pub(super) fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *cx.palette();
         let compact = self.density == Density::Compact;
-        let title: SharedString = if !self.search_query.is_empty() {
+        let title: SharedString = if self.has_active_search() {
             "Search results".into()
         } else {
             self.view_title().into()
@@ -127,7 +127,7 @@ impl MailWindow {
         self.refresh_list_rows(compact);
         // An open offline folder and where it is on disk.
         let offline_place: Option<(LabelId, String)> = match &self.view {
-            MailboxView::Label(id) if self.offline_active() && self.search_query.is_empty() => self.offline_dir(id).map(|d| (id.clone(), crate::offline_disk::shown_path(&d))),
+            MailboxView::Label(id) if self.offline_active() && !self.has_active_search() => self.offline_dir(id).map(|d| (id.clone(), crate::offline_disk::shown_path(&d))),
             _ => None,
         };
         let no_rows = self.shown_rows.borrow().is_empty();
@@ -272,7 +272,7 @@ impl MailWindow {
                     }),
             );
 
-        let coverage = if self.search_query.is_empty() {
+        let coverage = if !self.has_active_search() {
             None
         } else {
             Some(
@@ -299,10 +299,10 @@ impl MailWindow {
                 MailboxView::Label(id) => self.labels.iter().any(|l| &l.id == id && l.kind == LabelKind::Container),
                 _ => false,
             };
-            let (title, hint): (String, String) = match (&self.view, self.search_query.is_empty()) {
+            let (title, hint): (String, String) = match (&self.view, !self.has_active_search()) {
                 _ if container => ("This folder only holds other folders.".into(), "Mail cannot be stored here. Create a folder inside it to file messages.".into()),
                 _ if nothing_local => ("Downloading recent mail…".into(), paused_hint),
-                (_, false) => ("No results".into(), "Try another name or keyword.".into()),
+                (_, false) => ("No results".into(), "Try another name, keyword, or filter.".into()),
                 (MailboxView::Kind(LabelKind::Inbox), _) if focus_split && inbox_tab == FocusTab::Other => ("Nothing in Other.".into(), "Newsletters and automated mail land here.".into()),
                 (MailboxView::Kind(LabelKind::Inbox), _) => ("Your inbox is clear.".into(), "New mail will appear here.".into()),
                 (MailboxView::Kind(LabelKind::Snoozed), _) => ("No snoozed conversations".into(), "Snooze an email to return it to your inbox later.".into()),
@@ -312,7 +312,7 @@ impl MailWindow {
             };
             let empty_icon = if container {
                 "folder"
-            } else if matches!(self.view, MailboxView::Kind(LabelKind::Snoozed)) && self.search_query.is_empty() {
+            } else if matches!(self.view, MailboxView::Kind(LabelKind::Snoozed)) && !self.has_active_search() {
                 "clock"
             } else {
                 "inbox"
@@ -366,6 +366,7 @@ impl MailWindow {
             .size_full()
             .bg(p.list_surface())
             .child(header)
+            .children(self.render_active_search_chips(cx))
             .children(coverage)
             .child(body)
     }
@@ -381,7 +382,7 @@ impl MailWindow {
             view: self.view.clone(),
             filter: self.filter,
             inbox_tab: self.inbox_focus(),
-            searching: !self.search_query.is_empty(),
+            searching: self.has_active_search(),
             today: overlook_core::time::local_day(overlook_core::time::now(), &self.time_zone),
             time_zone_revision: self.time_zone_revision,
         };
@@ -462,13 +463,13 @@ impl MailWindow {
     pub(super) fn list_rows(&self) -> Vec<ListRow> {
         let mut rows = Vec::new();
         match &self.view {
-            MailboxView::Kind(LabelKind::Drafts) if self.search_query.is_empty() => {
+            MailboxView::Kind(LabelKind::Drafts) if !self.has_active_search() => {
                 rows.extend(self.drafts.iter().cloned().map(ListRow::Draft));
             }
-            MailboxView::Kind(LabelKind::Outbox) if self.search_query.is_empty() => {
+            MailboxView::Kind(LabelKind::Outbox) if !self.has_active_search() => {
                 rows.extend(self.outbox.iter().cloned().map(ListRow::Draft));
             }
-            MailboxView::Kind(LabelKind::Snoozed) if self.search_query.is_empty() && !self.all_inboxes_active() => {
+            MailboxView::Kind(LabelKind::Snoozed) if !self.has_active_search() && !self.all_inboxes_active() => {
                 let now = overlook_core::time::now();
                 let groups: Vec<overlook_core::SnoozeGroup> = self
                     .conversations
@@ -974,7 +975,7 @@ impl MailWindow {
 
     fn can_move_to_focused_inbox(&self, target: &super::ConversationRef) -> bool {
         self.inbox_focus() == Some(FocusTab::Other)
-            && self.search_query.trim().is_empty()
+            && !self.has_active_search()
             && self.position_of(target).is_some()
     }
 

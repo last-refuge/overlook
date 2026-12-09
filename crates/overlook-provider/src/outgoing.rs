@@ -25,6 +25,13 @@ impl Header for DispositionNotificationTo {
     }
 }
 
+fn push_unique_str<'a>(refs: &mut Vec<&'a str>, candidate: &'a str) {
+    let trimmed = candidate.trim();
+    if !trimmed.is_empty() && !refs.contains(&trimmed) {
+        refs.push(trimmed);
+    }
+}
+
 fn mailbox(address: &Address) -> Result<Mailbox, String> {
     let email = address.email.parse().map_err(|e| format!("invalid address “{}”: {e}", address.email))?;
     Ok(Mailbox::new(address.name.clone().filter(|n| !n.trim().is_empty()), email))
@@ -108,17 +115,31 @@ fn build_message(
         for a in &draft.bcc { builder = builder.bcc(mailbox(a)?); }
     }
     if let Some(source) = in_reply_to {
-        if let Some(id) = &source.rfc_message_id {
-            builder = builder.in_reply_to(id.clone());
-            let references = match &source.in_reply_to {
-                Some(parent) => format!("{parent} {id}"),
-                None => id.clone(),
-            };
-            builder = builder.references(references);
+        if let Some(id) = source.rfc_message_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            builder = builder.in_reply_to(id.to_owned());
+            let mut refs: Vec<&str> = Vec::new();
+            for r in &source.references {
+                push_unique_str(&mut refs, r);
+            }
+            if refs.is_empty() {
+                if let Some(parent) = &source.in_reply_to {
+                    push_unique_str(&mut refs, parent);
+                }
+            }
+            push_unique_str(&mut refs, id);
+            builder = builder.references(refs.join(" "));
         }
     } else if let Some(original) = &draft.imported {
-        if let Some(id) = &original.in_reply_to { builder = builder.in_reply_to(id.clone()); }
-        if !original.references.is_empty() { builder = builder.references(original.references.join(" ")); }
+        if let Some(id) = original.in_reply_to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            builder = builder.in_reply_to(id.to_owned());
+        }
+        let mut refs: Vec<&str> = Vec::new();
+        for r in &original.references {
+            push_unique_str(&mut refs, r);
+        }
+        if !refs.is_empty() {
+            builder = builder.references(refs.join(" "));
+        }
     }
     let bodies = overlook_core::compose::outgoing_bodies_with_font(draft, in_reply_to, font);
     let text = if bodies.text.is_empty() { "\n".to_owned() } else { bodies.text };
@@ -552,6 +573,37 @@ mod tests {
         assert!(
             data.contains("Disposition-Notification-To: jason@example.com\r\n"),
             "SMTP payload must preserve Disposition-Notification-To: {data}"
+        );
+    }
+
+    #[test]
+    fn depth_three_reply_chains_deduplicated_trimmed_references() {
+        let account = draft_account();
+        let mut draft = Draft::new(account.id.clone(), DraftKind::Reply, 0);
+        draft.to = vec![Address::named("Maya Chen", "maya@northstar.example")];
+        draft.subject = "Re: Brand update".into();
+        draft.body_text = "Sounds good.".into();
+
+        let mut source = quoted_source("<p>Latest</p>");
+        source.rfc_message_id = Some(" <m3@northstar.example> ".into());
+        source.in_reply_to = Some("<m2@northstar.example>".into());
+        source.references = vec![
+            " <m1@northstar.example> ".into(),
+            "<m2@northstar.example>".into(),
+            "".into(),
+            "<m1@northstar.example>".into(),
+        ];
+
+        let raw = build_raw(&account, &draft, Some(&source), "<m4@overlook.example>").unwrap();
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        assert_eq!(parsed.in_reply_to().as_text(), Some("m3@northstar.example"));
+        assert_eq!(
+            parsed.references().as_text_list().unwrap(),
+            vec![
+                "m1@northstar.example",
+                "m2@northstar.example",
+                "m3@northstar.example",
+            ]
         );
     }
 }

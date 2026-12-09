@@ -182,6 +182,17 @@ fn address(p: &Property) -> Option<Address> {
     })
 }
 
+/// iCloud can send more than one DTSTAMP in an event; the latest revision time wins.
+/// Every occurrence must still parse.
+fn latest_stamp(properties: &[Property], zone: &TimeZone) -> Result<Option<i64>, CalDavError> {
+    properties
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case("DTSTAMP"))
+        .try_fold(None, |latest, p| {
+            Ok(latest.max(Some(date(p, zone)?.timestamp)))
+        })
+}
+
 pub(super) fn events(
     body: &str,
     account: &Account,
@@ -299,12 +310,22 @@ pub(super) fn events(
         }
         reminders.sort_unstable();
         reminders.dedup();
-        let updated = one(props, "LAST-MODIFIED")?
-            .or(one(props, "DTSTAMP")?)
-            .map(|p| date(p, zone))
-            .transpose()?
-            .map(|v| v.timestamp)
-            .unwrap_or(0);
+        let last_modified = one(props, "LAST-MODIFIED")?;
+        // Duplicate stamps must all parse even when LAST-MODIFIED wins.
+        let stamps = props
+            .iter()
+            .filter(|p| p.name.eq_ignore_ascii_case("DTSTAMP"))
+            .count();
+        let stamp = if last_modified.is_none() || stamps > 1 {
+            latest_stamp(props, zone)?
+        } else {
+            None
+        };
+        let updated = match last_modified {
+            Some(p) => Some(date(p, zone)?.timestamp),
+            None => stamp,
+        }
+        .unwrap_or(0);
         result.push(Event {
             id: EventId(format!("{}:{identity}", calendar.id)),
             account_id: account.id.clone(),

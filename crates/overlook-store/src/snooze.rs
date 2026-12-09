@@ -99,6 +99,7 @@ pub(crate) fn wake_snoozes_for_incoming_tx(
                 "DELETE FROM conversation_snoozes WHERE account_id=?1 AND conversation_id=?2",
             )?
             .execute(params![account_id.0, conversation_id.0])?;
+            return_to_inbox_tx(tx, account_id, conversation_id, now())?;
             woken.push((account_id.clone(), conversation_id.clone()));
         }
     }
@@ -148,8 +149,76 @@ pub(crate) fn clear_snoozes_for_messages_tx(
     Ok(removed)
 }
 
-/// Clears active snoozes for conversations in `convs` that no longer carry the Inbox label
-/// on any message (e.g. after moving a snoozed conversation out of Inbox to a folder).
+fn has_active_inbox_tx(
+    tx: &Connection,
+    account: &AccountId,
+    conversation: &ConversationId,
+    inbox: &LabelId,
+) -> Result<bool> {
+    let found: Option<i64> = tx
+        .prepare_cached(
+            "SELECT 1 FROM messages m
+             JOIN message_labels ml ON ml.message_id = m.id
+             WHERE m.account_id=?1 AND m.conversation_id=?2 AND ml.label_id=?3
+               AND NOT EXISTS (
+                   SELECT 1 FROM message_labels ml2
+                   JOIN labels l2 ON l2.id = ml2.label_id
+                   WHERE ml2.message_id = m.id AND l2.kind IN ('trash', 'spam', 'archive')
+               )
+             LIMIT 1",
+        )?
+        .query_row(params![account.0, conversation.0, inbox.0], |r| r.get(0))
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn has_non_trash_spam_message_tx(
+    tx: &Connection,
+    account: &AccountId,
+    conversation: &ConversationId,
+) -> Result<bool> {
+    let found: Option<i64> = tx
+        .prepare_cached(
+            "SELECT 1 FROM messages m
+             WHERE m.account_id=?1 AND m.conversation_id=?2
+               AND NOT EXISTS (
+                   SELECT 1 FROM message_labels ml2
+                   JOIN labels l2 ON l2.id = ml2.label_id
+                   WHERE ml2.message_id = m.id AND l2.kind IN ('trash', 'spam')
+               )
+             LIMIT 1",
+        )?
+        .query_row(params![account.0, conversation.0], |r| r.get(0))
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Captures active snoozed conversations that currently have a message in Inbox (excluding
+/// Trash, Spam, or Archive) before a sync/delete mutation runs.
+pub(crate) fn snapshot_snoozed_inbox_tx(
+    tx: &Connection,
+) -> Result<HashSet<(AccountId, ConversationId)>> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT DISTINCT cs.account_id, cs.conversation_id
+         FROM conversation_snoozes cs
+         JOIN messages m ON m.account_id = cs.account_id AND m.conversation_id = cs.conversation_id
+         JOIN message_labels ml ON ml.message_id = m.id
+         JOIN labels l ON l.id = ml.label_id AND l.account_id = cs.account_id
+         WHERE l.kind = 'inbox'
+           AND NOT EXISTS (
+               SELECT 1 FROM message_labels ml2
+               JOIN labels l2 ON l2.id = ml2.label_id
+               WHERE ml2.message_id = m.id AND l2.kind IN ('trash', 'spam', 'archive')
+           )",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((AccountId(r.get(0)?), ConversationId(r.get(1)?)))
+    })?;
+    Ok(rows.collect::<std::result::Result<HashSet<_>, _>>()?)
+}
+
+/// Clears active snoozes for conversations in `convs` that no longer have any message
+/// in Inbox (excluding messages in Trash, Spam, or Archive).
 pub(crate) fn clear_snoozes_without_inbox_tx(
     tx: &Connection,
     account: &AccountId,
@@ -161,21 +230,12 @@ pub(crate) fn clear_snoozes_without_inbox_tx(
     let Some(inbox) = label_id_of_kind_tx(tx, account, LabelKind::Inbox)? else {
         return Ok(0);
     };
-    let mut check = tx.prepare_cached(
-        "SELECT 1 FROM messages m
-         JOIN message_labels ml ON ml.message_id = m.id
-         WHERE m.account_id=?1 AND m.conversation_id=?2 AND ml.label_id=?3
-         LIMIT 1",
-    )?;
     let mut del = tx.prepare_cached(
         "DELETE FROM conversation_snoozes WHERE account_id=?1 AND conversation_id=?2",
     )?;
     let mut removed = 0;
     for conv in convs {
-        let still_inbox: Option<i64> = check
-            .query_row(params![account.0, conv.0, inbox.0], |r| r.get(0))
-            .optional()?;
-        if still_inbox.is_none() {
+        if !has_active_inbox_tx(tx, account, conv, &inbox)? {
             removed += del.execute(params![account.0, conv.0])?;
         }
     }
@@ -197,17 +257,93 @@ fn return_to_inbox_tx(tx: &Connection, account: &AccountId, conversation: &Conve
         params![account.0, conversation.0],
         false,
     )?;
-    if msgs.iter().any(|m| m.has_label(&inbox)) {
+    let in_trash_or_spam = |m: &Message| [&trash, &spam].into_iter().flatten().any(|l| m.has_label(l));
+    if msgs.iter().any(|m| m.has_label(&inbox) && !in_trash_or_spam(m)) {
         return Ok(());
     }
     let latest = msgs
         .iter()
-        .filter(|m| ![&trash, &spam].into_iter().flatten().any(|l| m.has_label(l)))
+        .filter(|m| !in_trash_or_spam(m))
         .max_by_key(|m| m.date);
     if let Some(latest) = latest {
         apply_queued_change_tx(tx, account, LocalChange::AddLabel { message_ids: vec![latest.id.clone()], label_id: inbox }, ts)?;
     }
     Ok(())
+}
+
+/// Evicts stale snoozes for conversations in `convs`:
+/// - If a snoozed conversation previously had an active Inbox message (`had_inbox_before`),
+///   evict its snooze if remote sync or label removal moved it out of Inbox or into Archive/Trash/Spam.
+/// - If it was snoozed from Archive, Sent, or a folder (not in `had_inbox_before`), preserve
+///   the snooze across routine sync refreshes and evict only if no non-Trash/non-Spam message remains.
+pub(crate) fn evict_stale_snoozes_for_conversations_tx(
+    tx: &Connection,
+    account: &AccountId,
+    convs: &[ConversationId],
+    had_inbox_before: &HashSet<(AccountId, ConversationId)>,
+) -> Result<usize> {
+    if convs.is_empty() || !has_any_snoozes_tx(tx)? {
+        return Ok(0);
+    }
+    let snoozed = snoozes_map_tx(tx, account)?;
+    if snoozed.is_empty() {
+        return Ok(0);
+    }
+    let inbox = label_id_of_kind_tx(tx, account, LabelKind::Inbox)?;
+    let mut del = tx.prepare_cached(
+        "DELETE FROM conversation_snoozes WHERE account_id=?1 AND conversation_id=?2",
+    )?;
+    let mut removed = 0;
+    for conv in convs {
+        if !snoozed.contains_key(conv) {
+            continue;
+        }
+        let should_evict = if had_inbox_before.contains(&(account.clone(), conv.clone())) {
+            match inbox.as_ref() {
+                Some(inbox_id) => !has_active_inbox_tx(tx, account, conv, inbox_id)?,
+                None => false,
+            }
+        } else {
+            !has_non_trash_spam_message_tx(tx, account, conv)?
+        };
+        if should_evict {
+            removed += del.execute(params![account.0, conv.0])?;
+        }
+    }
+    Ok(removed)
+}
+
+/// Evicts stale snoozes for conversations touched by `messages` after remote sync/upsert.
+pub(crate) fn evict_stale_snoozes_for_messages_tx(
+    tx: &Connection,
+    messages: &[Message],
+    had_inbox_before: &HashSet<(AccountId, ConversationId)>,
+) -> Result<usize> {
+    if messages.is_empty() || !has_any_snoozes_tx(tx)? {
+        return Ok(0);
+    }
+    let mut by_account: HashMap<AccountId, HashSet<ConversationId>> = HashMap::new();
+    for m in messages {
+        if !m.conversation_id.0.is_empty() {
+            by_account
+                .entry(m.account_id.clone())
+                .or_default()
+                .insert(m.conversation_id.clone());
+        }
+    }
+    let mut removed = 0;
+    for (account_id, convs) in by_account {
+        let active_convs: Vec<ConversationId> = convs.into_iter().collect();
+        if !active_convs.is_empty() {
+            removed += evict_stale_snoozes_for_conversations_tx(
+                tx,
+                &account_id,
+                &active_convs,
+                had_inbox_before,
+            )?;
+        }
+    }
+    Ok(removed)
 }
 
 /// Removes snoozes whose conversation has no messages left on this device (after server delete).
@@ -653,6 +789,61 @@ mod tests {
         assert!(store.cancel_snooze(&acct.id, &ConversationId::from("late")).unwrap());
         assert!(store.message(&MessageId::from("late-1")).unwrap().unwrap().has_label(&inbox));
         assert_eq!(store.pending_operations(&acct.id).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn waking_reply_outside_inbox_returns_snoozed_conversation_to_inbox() {
+        let store = Store::open_in_memory().unwrap();
+        let acct = setup_account(&store, "acct-a", "a@example.com");
+        let conv = ConversationId::from("archived");
+        let inbox = LabelId::from("acct-a:inbox");
+        let existing = make_msg(&acct, "m1", "archived", 1000, false, Some("<m1@x>"), &["work"]);
+        store.upsert_messages(&[existing]).unwrap();
+        store.snooze_conversation_at(&acct.id, &conv, 50_000, 2000).unwrap();
+
+        // A new inbound reply filed outside Inbox (e.g. by a server rule) still wakes the snooze
+        // and returns the conversation to Inbox on both local state and server queue.
+        let reply = make_msg(&acct, "m2-reply", "archived", 3000, false, Some("<m2@x>"), &["work"]);
+        store.merge_remote_messages(&[reply], &BTreeSet::new()).unwrap();
+
+        assert!(store.snooze_for(&acct.id, &conv).unwrap().is_none());
+        assert!(store.message(&MessageId::from("m2-reply")).unwrap().unwrap().has_label(&inbox));
+        let inbox_convs = store
+            .conversations(&acct.id, "a@example.com", &MailboxView::Kind(LabelKind::Inbox), ListFilter::All, None)
+            .unwrap();
+        assert_eq!(inbox_convs.len(), 1);
+        assert_eq!(inbox_convs[0].id, conv);
+        let queued: Vec<OperationKind> = store.pending_operations(&acct.id).unwrap().into_iter().map(|op| op.kind).collect();
+        assert_eq!(
+            queued,
+            [OperationKind::AddLabel { message_ids: vec![MessageId::from("m2-reply")], label_id: inbox }]
+        );
+    }
+
+    #[test]
+    fn remote_sync_preserves_snoozed_archived_or_sent_threads_unless_trashed_or_spammed() {
+        let store = Store::open_in_memory().unwrap();
+        let acct = setup_account(&store, "acct-a", "a@example.com");
+        let arch = make_msg(&acct, "arch-1", "conv-arch", 1000, false, Some("<arch-1@x>"), &["work"]);
+        let sent = make_msg(&acct, "sent-1", "conv-sent", 1200, true, Some("<sent-1@x>"), &["sent"]);
+        store.upsert_messages(&[arch.clone(), sent.clone()]).unwrap();
+
+        store.snooze_conversation_at(&acct.id, &ConversationId::from("conv-arch"), 50_000, 2000).unwrap();
+        store.snooze_conversation_at(&acct.id, &ConversationId::from("conv-sent"), 50_000, 2000).unwrap();
+
+        // Routine sync refreshes (and outgoing follow-ups in Sent) must not evict snoozes for
+        // conversations that were intentionally snoozed from Archive, Sent, or a folder.
+        let sent_followup = make_msg(&acct, "sent-2", "conv-sent", 3000, true, Some("<sent-2@x>"), &["sent"]);
+        store.merge_remote_messages(&[arch.clone(), sent, sent_followup], &BTreeSet::new()).unwrap();
+        assert!(store.snooze_for(&acct.id, &ConversationId::from("conv-arch")).unwrap().is_some());
+        assert!(store.snooze_for(&acct.id, &ConversationId::from("conv-sent")).unwrap().is_some());
+
+        // Moving the archived conversation to Trash on the server does evict its snooze.
+        let mut trashed = arch;
+        trashed.label_ids = [LabelId::from("acct-a:trash")].into_iter().collect();
+        store.merge_remote_messages(&[trashed], &BTreeSet::new()).unwrap();
+        assert!(store.snooze_for(&acct.id, &ConversationId::from("conv-arch")).unwrap().is_none());
+        assert!(store.snooze_for(&acct.id, &ConversationId::from("conv-sent")).unwrap().is_some());
     }
 
     #[test]
