@@ -134,10 +134,8 @@ fn push_binding(out: &mut Vec<ResolvedBinding>, key: &str, ctx: &'static str, bi
     }
 }
 
-pub(crate) fn build_keybindings(prefs: &ShortcutPrefs) -> Vec<ResolvedBinding> {
-    let mut out: Vec<ResolvedBinding> = Vec::with_capacity(80);
-
-    // 1. Fixed non-customizable bindings (reserved in `overlook_core::shortcuts::FIXED_SHORTCUTS`).
+fn fixed_keybindings() -> Vec<ResolvedBinding> {
+    let mut out = Vec::with_capacity(16);
     push_binding(&mut out, "escape", WINDOW_CONTEXT, KeyBinding::new("escape", Escape, Some(WINDOW_CONTEXT)));
     push_binding(&mut out, "ctrl-b", WINDOW_CONTEXT, KeyBinding::new("ctrl-b", FormatBold, Some(WINDOW_CONTEXT)));
     push_binding(&mut out, "ctrl-i", WINDOW_CONTEXT, KeyBinding::new("ctrl-i", FormatItalic, Some(WINDOW_CONTEXT)));
@@ -152,6 +150,13 @@ pub(crate) fn build_keybindings(prefs: &ShortcutPrefs) -> Vec<ResolvedBinding> {
     push_binding(&mut out, "up", CALENDAR_CONTEXT, KeyBinding::new("up", CalendarSelectPrevious, Some(CALENDAR_CONTEXT)));
     push_binding(&mut out, "ctrl-f", SETTINGS_CONTEXT, KeyBinding::new("ctrl-f", FocusSettingsSearch, Some(SETTINGS_CONTEXT)));
     push_binding(&mut out, "f3", SETTINGS_CONTEXT, KeyBinding::new("f3", FocusSettingsSearch, Some(SETTINGS_CONTEXT)));
+    out
+}
+
+pub(crate) fn build_keybindings(prefs: &ShortcutPrefs) -> Vec<ResolvedBinding> {
+    // 1. Fixed non-customizable bindings (reserved in `overlook_core::shortcuts::FIXED_SHORTCUTS`).
+    let mut out = fixed_keybindings();
+    out.reserve(80);
 
     // 2. Non-conflicting secondary aliases (bound BEFORE primaries so menus show the primary key).
     let mut secondary_palette_uses_ctrl_shift_p = false;
@@ -763,11 +768,25 @@ mod tests {
 
     #[test]
     fn keys_reserved_in_core_are_the_fixed_bindings() {
-        let built = build_keybindings(&ShortcutPrefs::default());
+        let fixed = fixed_keybindings();
         for &(key, ctx, _) in overlook_core::shortcuts::FIXED_SHORTCUTS {
             assert!(
-                built.iter().any(|b| b.keystroke == key && b.context == gpui_context(ctx)),
+                fixed.iter().any(|b| b.keystroke == key && b.context == gpui_context(ctx)),
                 "{key:?} is reserved in {ctx:?} but not bound there"
+            );
+        }
+        for b in &fixed {
+            let in_core = overlook_core::shortcuts::FIXED_SHORTCUTS
+                .iter()
+                .any(|&(key, ctx, _)| b.keystroke == key && b.context == gpui_context(ctx));
+            let is_escape = b.keystroke == "escape" && b.context == WINDOW_CONTEXT;
+            let is_settings_search =
+                b.context == SETTINGS_CONTEXT && matches!(b.keystroke.as_str(), "ctrl-f" | "f3");
+            assert!(
+                in_core || is_escape || is_settings_search,
+                "fixed binding {:?} in {} must be listed in overlook_core::shortcuts::FIXED_SHORTCUTS",
+                b.keystroke,
+                b.context
             );
         }
     }
