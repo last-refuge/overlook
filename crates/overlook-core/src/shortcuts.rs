@@ -68,6 +68,33 @@ impl ShortcutContext {
     }
 }
 
+/// Keys Overlook binds itself, which no shortcut can take in an overlapping context:
+/// composer formatting anywhere in the window, extending the selection in the message list,
+/// and moving between events in the calendar. The app's keymap binds exactly these.
+pub const FIXED_SHORTCUTS: &[(&str, ShortcutContext, &str)] = &[
+    ("ctrl-b", ShortcutContext::Window, "Bold"),
+    ("ctrl-i", ShortcutContext::Window, "Italic"),
+    ("ctrl-shift-x", ShortcutContext::Window, "Strikethrough"),
+    ("ctrl-shift-c", ShortcutContext::Window, "Code"),
+    ("ctrl-shift-8", ShortcutContext::Window, "Bulleted list"),
+    ("ctrl-shift-7", ShortcutContext::Window, "Numbered list"),
+    ("ctrl-shift-9", ShortcutContext::Window, "Quote"),
+    ("shift-down", ShortcutContext::MessageList, "Extend selection down"),
+    ("shift-up", ShortcutContext::MessageList, "Extend selection up"),
+    ("down", ShortcutContext::Calendar, "Next event"),
+    ("up", ShortcutContext::Calendar, "Previous event"),
+];
+
+/// The fixed binding (see [`FIXED_SHORTCUTS`]) that giving `action` the normalized
+/// `keystroke` would collide with, by what it does.
+pub fn fixed_shortcut_for(action: ShortcutAction, keystroke: &str) -> Option<&'static str> {
+    let ctx = effective_context_for(action, keystroke);
+    FIXED_SHORTCUTS
+        .iter()
+        .find(|(key, fixed_ctx, _)| ctx.overlaps(*fixed_ctx) && keystrokes_conflict(keystroke, key))
+        .map(|(_, _, used_for)| *used_for)
+}
+
 /// Logical grouping for displaying actions in Settings -> Keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ShortcutCategory {
@@ -459,6 +486,11 @@ pub struct ShortcutConflict {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShortcutSetError {
     Invalid(ShortcutError),
+    /// The key is one Overlook binds itself in that context.
+    Fixed {
+        keystroke: String,
+        used_for: &'static str,
+    },
     Conflict {
         keystroke: String,
         conflicts_with: Vec<ShortcutAction>,
@@ -469,6 +501,9 @@ impl fmt::Display for ShortcutSetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(e) => write!(f, "{e}"),
+            Self::Fixed { keystroke, used_for } => {
+                write!(f, "{} is used for {used_for} and cannot be reassigned.", format_keystroke(keystroke))
+            }
             Self::Conflict { keystroke, conflicts_with } => {
                 let names: Vec<&str> = conflicts_with.iter().map(|a| a.label()).collect();
                 write!(
@@ -524,14 +559,28 @@ impl ShortcutPrefs {
         effective_context_for(action, &self.binding(action))
     }
 
-    /// Switches the active preset and drops any override that happens to match the new preset's default.
-    pub fn set_preset(&mut self, preset: ShortcutPreset) {
+    /// Switches the active preset and drops any override that happens to match the new preset's
+    /// default. An override whose key the new preset gives another action (or that Overlook
+    /// binds itself) is dropped too, so both never fire on one key: those actions go back to the
+    /// preset's key, and are returned with the key they had.
+    pub fn set_preset(&mut self, preset: ShortcutPreset) -> Vec<(ShortcutAction, String)> {
         self.preset = preset;
         self.overrides.retain(|action, raw| {
             normalize_keystroke(raw)
                 .ok()
                 .is_some_and(|norm| norm != action.default_binding(preset))
         });
+        let mut reset = Vec::new();
+        // Dropping one override restores a preset key, which may clash with another override.
+        while let Some(action) = self.overrides.keys().copied().find(|&action| {
+            let key = self.binding(action);
+            fixed_shortcut_for(action, &key).is_some() || !self.conflict_for(action, &key).is_empty()
+        }) {
+            let key = self.binding(action);
+            self.overrides.remove(&action);
+            reset.push((action, key));
+        }
+        reset
     }
 
     /// Number of active custom overrides differing from the active preset's defaults.
@@ -610,6 +659,9 @@ impl ShortcutPrefs {
         raw_keystroke: &str,
     ) -> Result<String, ShortcutSetError> {
         let norm = normalize_keystroke(raw_keystroke).map_err(ShortcutSetError::Invalid)?;
+        if let Some(used_for) = fixed_shortcut_for(action, &norm) {
+            return Err(ShortcutSetError::Fixed { keystroke: norm, used_for });
+        }
         let conflicts = self.conflict_for(action, &norm);
         if !conflicts.is_empty() {
             return Err(ShortcutSetError::Conflict {
@@ -1192,18 +1244,41 @@ mod tests {
     }
 
     #[test]
-    fn switching_preset_detects_conflicts_with_existing_overrides() {
+    fn overrides_cannot_take_keys_overlook_binds_itself() {
         let mut prefs = ShortcutPrefs::default();
-        // `c` is free in Outlook preset.
+        // Down moves between events in the calendar; deleting there instead is refused.
+        assert_eq!(
+            prefs.set_override_checked(ShortcutAction::CalendarDeleteSelected, "down"),
+            Err(ShortcutSetError::Fixed { keystroke: "down".into(), used_for: "Next event" })
+        );
+        assert_eq!(prefs.binding(ShortcutAction::CalendarDeleteSelected), ShortcutAction::CalendarDeleteSelected.default_binding(prefs.preset));
+        // Composer formatting keys are taken everywhere.
+        assert!(matches!(prefs.set_override_checked(ShortcutAction::SyncNow, "ctrl-b"), Err(ShortcutSetError::Fixed { .. })));
+        assert!(matches!(prefs.set_override_checked(ShortcutAction::Archive, "ctrl-shift-x"), Err(ShortcutSetError::Fixed { .. })));
+        // The same key in a context the fixed binding doesn't reach is fine.
+        assert_eq!(prefs.set_override_checked(ShortcutAction::NextConversation, "down").unwrap(), "down");
+        assert_eq!(prefs.set_override_checked(ShortcutAction::CalendarNext, "shift-down").unwrap(), "shift-down");
+    }
+
+    #[test]
+    fn switching_preset_resets_overrides_whose_keys_the_new_preset_uses() {
+        let mut prefs = ShortcutPrefs::default();
+        // `c` is free in Outlook preset, and so is F6.
         prefs.set_override_checked(ShortcutAction::SyncNow, "c").unwrap();
+        prefs.set_override_checked(ShortcutAction::Compose, "f6").unwrap();
         assert!(find_conflicts(&prefs).is_empty());
 
-        // Switching to Gmail makes Compose = `c`, conflicting with SyncNow = `c`.
-        prefs.set_preset(ShortcutPreset::Gmail);
-        let conflicts = find_conflicts(&prefs);
-        assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].action_a, ShortcutAction::Compose);
-        assert_eq!(conflicts[0].action_b, ShortcutAction::SyncNow);
+        // Gmail gives `c` to Compose, but Compose keeps F6 here, so `c` stays SyncNow's.
+        assert!(prefs.set_preset(ShortcutPreset::Gmail).is_empty());
+        assert_eq!(prefs.binding(ShortcutAction::SyncNow), "c");
+
+        // Without the Compose override, Gmail's `c` wins and SyncNow returns to its preset key.
+        prefs.set_preset(ShortcutPreset::Outlook);
+        assert!(prefs.reset_action(ShortcutAction::Compose));
+        assert_eq!(prefs.set_preset(ShortcutPreset::Gmail), vec![(ShortcutAction::SyncNow, "c".to_owned())]);
+        assert!(!prefs.is_overridden(ShortcutAction::SyncNow));
+        assert_eq!(prefs.binding(ShortcutAction::Compose), "c");
+        assert!(find_conflicts(&prefs).is_empty());
     }
 
     #[test]
