@@ -93,6 +93,7 @@ fn make_key_binding(action: ShortcutAction, key: &str, ctx: &'static str) -> Key
         ShortcutAction::SwitchToMail => KeyBinding::new(key, SwitchToMail, context),
         ShortcutAction::SwitchToCalendar => KeyBinding::new(key, SwitchToCalendar, context),
         ShortcutAction::SwitchToContacts => KeyBinding::new(key, SwitchToContacts, context),
+        ShortcutAction::ToggleSidebar => KeyBinding::new(key, ToggleSidebar, context),
         ShortcutAction::OpenSettings => KeyBinding::new(key, OpenSettings, context),
         ShortcutAction::Quit => KeyBinding::new(key, QuitOverlook, context),
         ShortcutAction::NewEvent => KeyBinding::new(key, NewEventAction, context),
