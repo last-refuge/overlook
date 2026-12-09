@@ -14,7 +14,32 @@ than blanking the body. Consent/theme changes clear previous pixels; non-inline
 attachment downloads do not reload the browser document.
 A 2x browser backing surface preserves sharp text on supported HiDPI displays.
 GPUI forwards document-relative pointer, selection and keyboard input to the live DOM;
-Chromium root scrollbars are hidden. This is not a
+Chromium root scrollbars are hidden. A document wider than the pane (by more than
+8 CSS pixels) is shrunk to fit it with CSS `zoom` on the root, measured unzoomed on
+every layout; the message header shows the percentage. Hit-testing stays in
+viewport coordinates under root zoom, but `body.scrollHeight` stays unzoomed and
+is scaled when measuring height. Overflow sized against the viewport (`width:100%`
+plus padding) grows as the zoom shrinks, so a zoom that leaves the page wider than
+scaling predicts by over half the original overflow is dropped and the page stays
+at full size. The zoom reported is the one Chromium applied, which an email's inline
+`!important` can override. Below `MIN_ZOOM` (65%) text gets too small, so the
+document stays at 65%. Whatever still overflows by more than 8 CSS pixels, at any
+zoom, is never cut off (8 pixels or less is clipped): the native body scrolls sideways (only the body, not the header), with a horizontal
+scrollbar kept at the bottom of the visible part of the body rather than the end of
+the message. The scrollbar shows while the pointer is over the body, so a mouse user
+can find it, and fades out once the pointer leaves and scrolling stops. Left and
+Right arrow keys scroll the wide messages that are on screen. The header badge says
+"the smallest size" only at 65%. Wide documents are
+captured in columns of at most 1024 CSS pixels (or the pane width, if wider),
+keyed by left and top, and only the visible columns are requested, so tile memory
+does not grow with the document's width. The engine never wants more tiles than
+both caches hold (12), nearest the middle of the visible rows first so overscan is
+cut before anything on screen, or the two would evict and recapture each other
+forever. Twelve 512-pixel rows across two columns cover about 2,500 CSS pixels of
+visible height; a taller reader scrolled across a column boundary leaves its top or
+bottom strip blank. Chromium hit-tests only inside its own
+viewport, so input scrolls it to the pointer's document point in both axes first;
+tile captures are in document coordinates whatever its scroll. This is not a
 static screenshot substitute or an external browser window. Cards, rounded links,
 background panels, stylesheet cascade, responsive rules, tables and typography
 are rendered by the browser rather than approximated by native text layout.
