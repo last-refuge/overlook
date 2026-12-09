@@ -128,6 +128,7 @@ pub enum ShortcutAction {
     SwitchToMail,
     SwitchToCalendar,
     SwitchToContacts,
+    ToggleSidebar,
     OpenSettings,
     Quit,
     // Calendar
@@ -145,7 +146,7 @@ pub enum ShortcutAction {
 }
 
 impl ShortcutAction {
-    pub const ALL: [ShortcutAction; 39] = [
+    pub const ALL: [ShortcutAction; 40] = [
         Self::Compose,
         Self::Reply,
         Self::ReplyAll,
@@ -172,6 +173,7 @@ impl ShortcutAction {
         Self::SwitchToMail,
         Self::SwitchToCalendar,
         Self::SwitchToContacts,
+        Self::ToggleSidebar,
         Self::OpenSettings,
         Self::Quit,
         Self::NewEvent,
@@ -215,6 +217,7 @@ impl ShortcutAction {
             Self::SwitchToMail => "Go to Mail",
             Self::SwitchToCalendar => "Go to Calendar",
             Self::SwitchToContacts => "Go to Contacts",
+            Self::ToggleSidebar => "Toggle navigation sidebar",
             Self::OpenSettings => "Settings",
             Self::Quit => "Quit Overlook",
             Self::NewEvent => "New event",
@@ -259,6 +262,7 @@ impl ShortcutAction {
             | Self::SwitchToMail
             | Self::SwitchToCalendar
             | Self::SwitchToContacts
+            | Self::ToggleSidebar
             | Self::OpenSettings
             | Self::Quit => ShortcutCategory::Navigation,
             Self::NewEvent
@@ -315,6 +319,7 @@ impl ShortcutAction {
             | Self::SwitchToMail
             | Self::SwitchToCalendar
             | Self::SwitchToContacts
+            | Self::ToggleSidebar
             | Self::OpenSettings
             | Self::Quit
             | Self::NewEvent
@@ -376,6 +381,7 @@ impl ShortcutAction {
             (_, Self::SwitchToMail) => "ctrl-1",
             (_, Self::SwitchToCalendar) => "ctrl-2",
             (_, Self::SwitchToContacts) => "ctrl-3",
+            (_, Self::ToggleSidebar) => "ctrl-\\",
             (_, Self::OpenSettings) => "ctrl-,",
             (_, Self::Quit) => "ctrl-q",
 
@@ -1016,6 +1022,8 @@ mod tests {
         assert_eq!(prefs.binding(ShortcutAction::MoveSelected), "v");
         assert_eq!(prefs.binding(ShortcutAction::NextConversation), "j");
         assert_eq!(prefs.binding(ShortcutAction::PrevConversation), "k");
+        assert_eq!(prefs.binding(ShortcutAction::ToggleSidebar), "ctrl-\\");
+        assert_eq!(prefs.hint(ShortcutAction::ToggleSidebar), "Ctrl \\");
         assert_eq!(prefs.binding(ShortcutAction::CalendarToday), "t");
         assert_eq!(prefs.binding(ShortcutAction::CalendarAgenda), "a");
     }
@@ -1029,6 +1037,8 @@ mod tests {
         // Reused Overlook/Gmail keys
         assert_eq!(prefs.binding(ShortcutAction::NextConversation), "j");
         assert_eq!(prefs.binding(ShortcutAction::PrevConversation), "k");
+        assert_eq!(prefs.binding(ShortcutAction::ToggleSidebar), "ctrl-\\");
+        assert_eq!(prefs.hint(ShortcutAction::ToggleSidebar), "Ctrl \\");
         assert_eq!(prefs.binding(ShortcutAction::Archive), "e");
         assert_eq!(prefs.binding(ShortcutAction::ToggleStar), "s");
         assert_eq!(prefs.binding(ShortcutAction::MoveSelected), "v");

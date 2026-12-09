@@ -917,7 +917,13 @@ impl MailWindow {
             // Calendar and Contacts belong to a mail account, not to offline folders.
             self.leave_offline(window, cx);
         }
+        let old_module = self.module;
         self.module = module;
+        if self.sidebar_collapsed.is_collapsed(old_module) != self.sidebar_collapsed.is_collapsed(module)
+            || !self.sidebar_collapsed.is_collapsed(module)
+        {
+            self.reset_panes(cx);
+        }
         self.toolbar_more_open = false;
         self.toolbar_editing = false;
         self.save_setting("last_module", &match module { Module::Calendar => "calendar", Module::Contacts => "contacts", Module::Mail => "mail" });
