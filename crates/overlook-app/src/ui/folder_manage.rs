@@ -12,6 +12,7 @@ pub(crate) enum FolderPromptMode {
     /// A new folder at the top level, or inside `parent`.
     New { parent: Option<Label> },
     Rename { label: Label },
+    NewLabelAndMove { messages: Vec<MessageId> },
 }
 
 pub(crate) struct FolderPrompt {
@@ -50,7 +51,7 @@ impl MailWindow {
         let current = match &mode {
             // The last part of the name: IMAP shows nesting as " / ", Gmail as "/".
             FolderPromptMode::Rename { label } => label.name.rsplit(" / ").next().and_then(|n| n.rsplit('/').next()).unwrap_or(&label.name).to_owned(),
-            FolderPromptMode::New { .. } => String::new(),
+            FolderPromptMode::New { .. } | FolderPromptMode::NewLabelAndMove { .. } => String::new(),
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Folder name").default_value(current));
         let enter = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
@@ -99,6 +100,11 @@ impl MailWindow {
         let (renaming, parent) = match &prompt.mode {
             FolderPromptMode::New { parent } => (None, parent.clone()),
             FolderPromptMode::Rename { label } => (Some(label.clone()), None),
+            FolderPromptMode::NewLabelAndMove { .. } => (None, None),
+        };
+        let move_messages = match &prompt.mode {
+            FolderPromptMode::NewLabelAndMove { messages } => Some(messages.clone()),
+            _ => None,
         };
         // The dialog this request belongs to: it may be closed, and another opened, before
         // the server answers.
@@ -129,6 +135,11 @@ impl MailWindow {
                             this.close_folder_prompt(window, cx);
                         }
                         this.after_folder_change(&account_id, window, cx);
+                        if let Some(messages) = move_messages {
+                            this.note_recent_move(MailboxView::Label(label.id.clone()));
+                            this.move_to_label_for(account_id, messages, label.id, window, cx);
+                            return;
+                        }
                         let what = if renaming.is_some() { "Renamed to" } else { "Created" };
                         crate::ui::toast(window, cx, crate::notify::Level::Success, format!("{what} “{}”.", label.name));
                     }
@@ -530,6 +541,7 @@ impl MailWindow {
         let (title, action) = match &prompt.mode {
             FolderPromptMode::New { parent: None } => (format!("New {noun}"), "Create"),
             FolderPromptMode::New { parent: Some(parent) } => (format!("New {noun} in “{}”", parent.name), "Create"),
+            FolderPromptMode::NewLabelAndMove { .. } => ("New Gmail label".into(), "Create and move"),
             FolderPromptMode::Rename { label } => (format!("Rename “{}”", label.name), "Rename"),
         };
         let account = if self.is_offline(&prompt.account) { "Offline folders · kept in folders on this computer".to_owned() } else { self.account_name(&prompt.account) };

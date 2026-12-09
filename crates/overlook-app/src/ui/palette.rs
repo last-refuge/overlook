@@ -15,6 +15,7 @@ pub(crate) enum PaletteCommand {
     View(MailboxView),
     AllInboxes,
     MoveTo(MailboxView),
+    CreateLabelAndMove { account: AccountId, messages: Vec<MessageId> },
     Account(AccountId),
     Settings(SettingsPage),
     AddCalendarSubscription,
@@ -233,7 +234,25 @@ impl MailWindow {
             }
             PaletteMode::MoveTo => self.move_entries(),
         };
-        filter_entries(&entries, &query)
+        let mut matches = filter_entries(&entries, &query);
+        if p.mode == PaletteMode::MoveTo && !self.offline_active() {
+            let targets = self.target_message_ids_by_account();
+            let target = (targets.len() == 1).then(|| targets.into_iter().next()).flatten();
+            if let Some((account, messages)) = target.filter(|(account, _)| {
+                self.manages_folders(account)
+                    && self.known_account(account).is_some_and(|a| a.provider == ProviderKind::Gmail)
+            }) {
+                let entry = PaletteEntry {
+                    title: "Create label and move…".into(),
+                    hint: None,
+                    section: None,
+                    icon: Some("folder"),
+                    command: PaletteCommand::CreateLabelAndMove { account, messages },
+                };
+                matches.insert(matches.len().min(PALETTE_ROWS - 1), entry);
+            }
+        }
+        matches
     }
 
     fn move_palette_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
@@ -288,6 +307,9 @@ impl MailWindow {
             PaletteCommand::MoveTo(view) => {
                 let drag = ConversationDrag { mail: DraggedMail::Selection, title: String::new(), count: 0 };
                 self.drop_on_view(drag, view, window, cx);
+            }
+            PaletteCommand::CreateLabelAndMove { account, messages } => {
+                self.open_folder_prompt(account, super::folder_manage::FolderPromptMode::NewLabelAndMove { messages }, window, cx);
             }
             PaletteCommand::Account(id) => {
                 if self.is_message_window() {
