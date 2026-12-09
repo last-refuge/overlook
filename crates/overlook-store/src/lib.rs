@@ -549,7 +549,13 @@ impl Store {
     pub fn delete_label(&self, account: &AccountId, id: &LabelId, with_messages: bool) -> Result<()> {
         self.with_tx(|tx| {
             ensure_owned(tx, Owned::Label, account, [id.0.as_str()])?;
-            let affected: Vec<ConversationId> = if snooze::has_any_snoozes_tx(tx)? {
+            let track_snoozes = snooze::has_any_snoozes_tx(tx)?;
+            let had_inbox_before = if track_snoozes {
+                snooze::snapshot_snoozed_inbox_tx(tx)?
+            } else {
+                HashSet::new()
+            };
+            let affected: Vec<ConversationId> = if track_snoozes {
                 let mut stmt = tx.prepare_cached(
                     "SELECT DISTINCT m.conversation_id
                      FROM messages m
@@ -571,7 +577,7 @@ impl Store {
                     .map(|c| (account.clone(), c.clone()))
                     .collect();
                 snooze::prune_empty_snoozes_tx(tx, &pairs)?;
-                snooze::clear_snoozes_without_inbox_tx(tx, account, &affected)?;
+                snooze::evict_stale_snoozes_for_conversations_tx(tx, account, &affected, &had_inbox_before)?;
             }
             Ok(())
         })
@@ -608,11 +614,19 @@ impl Store {
     /// Inserts or replaces messages, including their labels and attachments.
     pub fn upsert_messages(&self, messages: &[Message]) -> Result<()> {
         self.with_tx(|tx| {
+            let track_snoozes = snooze::has_any_snoozes_tx(tx)?;
+            let had_inbox_before = if track_snoozes {
+                snooze::snapshot_snoozed_inbox_tx(tx)?
+            } else {
+                HashSet::new()
+            };
             for m in messages {
                 upsert_message_tx(tx, m)?;
             }
-            snooze::wake_snoozes_for_incoming_tx(tx, messages)?;
-            snooze::evict_stale_snoozes_for_messages_tx(tx, messages)?;
+            if track_snoozes {
+                snooze::wake_snoozes_for_incoming_tx(tx, messages)?;
+                snooze::evict_stale_snoozes_for_messages_tx(tx, messages, &had_inbox_before)?;
+            }
             Ok(())
         })
     }
@@ -634,6 +648,11 @@ impl Store {
         }
         self.with_tx(|tx| {
             let track_snoozes = snooze::has_any_snoozes_tx(tx)?;
+            let had_inbox_before = if track_snoozes {
+                snooze::snapshot_snoozed_inbox_tx(tx)?
+            } else {
+                HashSet::new()
+            };
             let mut merged_for_snooze: Vec<Message> = if track_snoozes {
                 Vec::with_capacity(messages.len())
             } else {
@@ -714,7 +733,7 @@ impl Store {
             }
             if track_snoozes {
                 snooze::wake_snoozes_for_incoming_tx(tx, &merged_for_snooze)?;
-                snooze::evict_stale_snoozes_for_messages_tx(tx, &merged_for_snooze)?;
+                snooze::evict_stale_snoozes_for_messages_tx(tx, &merged_for_snooze, &had_inbox_before)?;
             }
             Ok(())
         })
