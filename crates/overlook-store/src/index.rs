@@ -301,16 +301,22 @@ impl MailIndex {
 
     /// Keeps one open conversation in Unread search results for as long as it matches.
     pub fn conversations_matching_including(&self, hits: &BTreeSet<MessageId>, owner_email: &str, filter: ListFilter, open: Option<&ConversationId>) -> Vec<ConversationSummary> {
+        let trash = self.label_of_kind(LabelKind::Trash);
+        let in_trash = |m: &Message| trash.as_ref().is_some_and(|t| m.has_label(t));
         let mut convs: BTreeSet<&ConversationId> = BTreeSet::new();
         for id in hits {
             if let Some(c) = self.conv_of.get(id) {
                 convs.insert(c);
             }
         }
+        let mut visible: Vec<&Message> = Vec::new();
         let mut out: Vec<ConversationSummary> = convs
             .into_iter()
             .filter_map(|c| {
-                let mut summary = ConversationSummary::from_messages(self.by_conv.get(c)?, owner_email, &self.pending)?;
+                let msgs = self.by_conv.get(c)?;
+                visible.clear();
+                visible.extend(msgs.iter().filter(|m| !in_trash(m) || hits.contains(&m.id)));
+                let mut summary = ConversationSummary::from_message_refs(&visible, owner_email, &self.pending)?;
                 summary.snoozed_until = self.snoozes.get(&summary.id).copied();
                 Some(summary)
             })

@@ -266,6 +266,7 @@ pub struct Prefs {
     pub show_previews: bool,
     /// Use dark message bodies when the app's active theme is dark.
     pub dark_message_body: bool,
+    pub prefer_plain_text: bool,
     pub mark_as_read: MarkAsRead,
     pub mark_as_read_delay_secs: u32,
     pub reply_all_by_default: bool,
@@ -313,6 +314,7 @@ impl Default for Prefs {
             show_avatars: true,
             show_previews: true,
             dark_message_body: false,
+            prefer_plain_text: false,
             mark_as_read: MarkAsRead::WhenSelected,
             mark_as_read_delay_secs: 3,
             reply_all_by_default: false,
@@ -503,6 +505,13 @@ mod tests {
     }
 
     #[test]
+    fn message_bodies_default_to_light_paper_and_keep_existing_dark_opt_in() {
+        assert!(!Prefs::default().dark_message_body);
+        assert!(!serde_json::from_str::<Prefs>(r#"{"dark_message_body":false}"#).unwrap().dark_message_body);
+        assert!(serde_json::from_str::<Prefs>(r#"{"dark_message_body":true}"#).unwrap().dark_message_body);
+    }
+
+    #[test]
     fn defaults_survive_partial_json() {
         let p: Prefs = serde_json::from_str(r#"{"clock_24h":true}"#).unwrap();
         assert!(p.clock_24h);
@@ -510,14 +519,17 @@ mod tests {
         assert_eq!(p.new_mail_notifications, NewMailNotifications::FocusedOnly);
         assert_eq!(p.time_zone, None);
         assert!(!p.dark_message_body);
+        assert!(!p.prefer_plain_text);
         let custom = Prefs {
             time_zone: Some(crate::tz::ZoneDefinition::Named("America/Toronto".into())),
             dark_message_body: true,
+            prefer_plain_text: true,
             ..p
         };
         let restored: Prefs = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
         assert_eq!(restored.time_zone, custom.time_zone);
         assert!(restored.dark_message_body);
+        assert!(restored.prefer_plain_text);
     }
 
     #[test]

@@ -175,6 +175,17 @@ pub(crate) fn sync_connected_contacts(store: &Store, account: &Account) -> Optio
 /// Downloads calendars and events. Errors are recorded in the calendar status only; they
 /// never block mail.
 async fn sync_calendar(store: &Store, provider: &dyn CalendarProvider, account: &Account, outcome: &mut SyncOutcome) {
+    struct CalendarStatusGuard<'a> {
+        store: &'a Store,
+        acct: &'a AccountId,
+        next: SyncState,
+    }
+    impl Drop for CalendarStatusGuard<'_> {
+        fn drop(&mut self) {
+            set_calendar_status(self.store, self.acct, &self.next);
+        }
+    }
+
     let acct = &account.id;
     let projection = overlook_core::tz::current_definition();
     let zone_revision = overlook_core::tz::revision();
@@ -182,16 +193,21 @@ async fn sync_calendar(store: &Store, provider: &dyn CalendarProvider, account: 
         set_calendar_status(store, acct, &SyncState::SignInRequired);
         return;
     }
+    let fallback = match calendar_status(store, acct) {
+        SyncState::Syncing => SyncState::Offline,
+        other => other,
+    };
+    let mut status_guard = CalendarStatusGuard { store, acct, next: fallback };
     set_calendar_status(store, acct, &SyncState::Syncing);
     let calendars = match provider.list_calendars(account).await {
         Ok(c) => c,
         Err(e) => {
-            set_calendar_status(store, acct, &state_for(&e));
+            status_guard.next = state_for(&e);
             return;
         }
     };
     if let Err(e) = store.replace_calendars(acct, &calendars) {
-        set_calendar_status(store, acct, &SyncState::SyncFailed(e.to_string()));
+        status_guard.next = SyncState::SyncFailed(e.to_string());
         return;
     }
     // Bumped when the event mapping gains fields: existing sync tokens are dropped once so
@@ -208,27 +224,32 @@ async fn sync_calendar(store: &Store, provider: &dyn CalendarProvider, account: 
             Err(ProviderError::CheckpointExpired) => match provider.fetch_events(account, calendar, None).await {
                 Ok(c) => c,
                 Err(e) => {
-                    set_calendar_status(store, acct, &state_for(&e));
+                    status_guard.next = state_for(&e);
                     return;
                 }
             },
             Err(e) => {
-                set_calendar_status(store, acct, &state_for(&e));
+                status_guard.next = state_for(&e);
                 return;
             }
         };
         // Local intent wins until it has been replayed: a locally deleted or edited event
         // that the server still reports must not come back in this download.
-        if overlook_core::tz::revision() != zone_revision || overlook_core::tz::current_definition() != projection { return; }
+        if overlook_core::tz::revision() != zone_revision || overlook_core::tz::current_definition() != projection {
+            return;
+        }
         match store.apply_calendar_download(acct, &projection, &changes.upserts, &changes.deleted, changes.next_sync_token.as_deref().map(|token| (key.as_str(), token))) {
             Ok(true) => {},
             Ok(false) => return,
-            Err(e) => { set_calendar_status(store, acct, &SyncState::SyncFailed(e.to_string())); return; }
+            Err(e) => {
+                status_guard.next = SyncState::SyncFailed(e.to_string());
+                return;
+            }
         }
         outcome.calendar_changes += changes.upserts.len() + changes.deleted.len();
     }
     let _ = store.set_setting(&coverage_key, &CALENDAR_COVERAGE);
-    set_calendar_status(store, acct, &SyncState::UpToDate);
+    status_guard.next = SyncState::UpToDate;
 }
 
 pub const RATE_LIMIT_WORDING: &str = "The mail service asked Overlook to slow down. Downloading continues in about a minute.";
@@ -721,10 +742,9 @@ async fn download(store: &Store, provider: &dyn MailProvider, account: &Account,
     let protected = store.pending_message_ids(acct).unwrap_or_default();
     let moving = pending_moves(store, acct);
     let checkpoint = store.checkpoint(acct).ok().flatten();
-    let have_messages = store.message_count(acct).unwrap_or(0) > 0 || !backlog(store, acct).is_empty();
 
     match checkpoint {
-        Some(cp) if have_messages => {
+        Some(cp) => {
             let fetched = if verify {
                 provider.verify_changes(account, &cp).await
             } else {
@@ -866,7 +886,11 @@ async fn replay_operations(
 
     // Fewer provider calls: overridden flag changes are skipped and runs of the same change
     // go as one batch. Each sent operation stands for the queued ones in `covered`.
-    let plan = overlook_core::ops::plan_replay(ops.into_iter().filter(|op| op.state != OperationState::Applied).collect());
+    let plan = overlook_core::ops::plan_replay(
+        ops.into_iter()
+            .filter(|op| !matches!(op.state, OperationState::Applied | OperationState::Failed))
+            .collect(),
+    );
     for id in &plan.superseded {
         let _ = store.set_operation_state(id, OperationState::Applied, None);
     }
@@ -914,8 +938,37 @@ async fn replay_operations(
                     match provider.reconcile_send(&account, &draft).await {
                         Ok(SendOutcome::Delivered(provider_id)) => {
                             let rfc = overlook_provider::draft_message_id(&draft);
+                            let mut message = overlook_provider::sample::sent_message_with_font(
+                                &account,
+                                &draft,
+                                context.in_reply_to.as_ref(),
+                                &provider_id,
+                                &rfc,
+                                sent_label.as_ref(),
+                                now(),
+                                context.outgoing_font.as_ref(),
+                            );
+                            if provider.kind() == ProviderKind::Gmail {
+                                message.id = overlook_provider::gmail::mapping::local_message_id(&account.id, &provider_id.0);
+                            } else if let Ok(Some(existing_id)) = store.message_id_for_provider_id(&account.id, &provider_id) {
+                                message.id = existing_id;
+                            }
+                            if draft.conversation_id.is_none() {
+                                if let Some(existing) = store
+                                    .message(&message.id)
+                                    .ok()
+                                    .flatten()
+                                    .filter(|m| !m.conversation_id.0.is_empty())
+                                {
+                                    message.conversation_id = existing.conversation_id;
+                                } else if let Some(source) = &context.in_reply_to {
+                                    if !source.conversation_id.0.is_empty() {
+                                        message.conversation_id = source.conversation_id.clone();
+                                    }
+                                }
+                            }
                             Ok(overlook_provider::SentReceipt {
-                                message: overlook_provider::sample::sent_message_with_font(&account, &draft, context.in_reply_to.as_ref(), &provider_id, &rfc, sent_label.as_ref(), now(), context.outgoing_font.as_ref()),
+                                message,
                                 provider_id,
                                 rfc_message_id: Some(rfc),
                             })
@@ -1093,8 +1146,7 @@ async fn replay_operations(
                     Err(ProviderError::Rejected(reason)) => {
                         set_states(&covered, OperationState::Failed, Some(&reason));
                         outcome.failed.push(kind.describe());
-                        final_state = SyncState::SyncFailed(reason);
-                        break;
+                        continue;
                     }
                     Err(err) => {
                         set_states(&covered, OperationState::Pending, Some(&err.to_string()));
@@ -3010,5 +3062,214 @@ mod tests {
         block_on(drain_backlog(&store, &provider, &account, &mut outcome, Instant::now() + Duration::from_secs(5))).unwrap();
         assert_eq!(*provider.bodies.lock().unwrap(), vec![pid(&waiting).0, pid(&opened).0], "the backlog skips the opened message; the re-download fetches it");
         assert_eq!(queued_downloads(&store, &account.id), 0);
+    }
+
+    #[test]
+    fn empty_account_with_checkpoint_runs_incremental_sync_instead_of_download_full() {
+        struct EmptyInboxProvider {
+            snapshots: Mutex<usize>,
+            fetches: Mutex<usize>,
+        }
+        impl MailProvider for EmptyInboxProvider {
+            fn kind(&self) -> ProviderKind { ProviderKind::Gmail }
+            fn probe(&self) -> BoxFuture<'_, Result<(), ProviderError>> { Box::pin(async { Ok(()) }) }
+            fn fetch_snapshot(&self, _account: &Account) -> BoxFuture<'_, Result<MailboxSnapshot, ProviderError>> {
+                *self.snapshots.lock().unwrap() += 1;
+                Box::pin(async { Ok(MailboxSnapshot { checkpoint: Some("cp-full".into()), ..Default::default() }) })
+            }
+            fn fetch_changes(&self, _account: &Account, _checkpoint: &str) -> BoxFuture<'_, Result<RemoteChanges, ProviderError>> {
+                *self.fetches.lock().unwrap() += 1;
+                Box::pin(async { Ok(RemoteChanges { checkpoint: Some("cp-2".into()), ..Default::default() }) })
+            }
+            fn fetch_messages(&self, _account: &Account, _ids: &[ProviderId], _labels: &[Label]) -> BoxFuture<'_, Result<Vec<Message>, ProviderError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn apply(&self, _account: &Account, _op: &PendingOperation, _messages: &[Message], _labels: &[Label]) -> BoxFuture<'_, Result<AppliedChanges, ProviderError>> {
+                Box::pin(async { Ok(AppliedChanges::default()) })
+            }
+            fn send(&self, _account: &Account, _draft: &Draft, _context: SendContext) -> BoxFuture<'_, Result<SentReceipt, ProviderError>> {
+                Box::pin(async { Err(ProviderError::Rejected("unused".into())) })
+            }
+            fn reconcile_send(&self, _account: &Account, _draft: &Draft) -> BoxFuture<'_, Result<SendOutcome, ProviderError>> {
+                Box::pin(async { Ok(SendOutcome::NotDelivered) })
+            }
+        }
+
+        let (store, account) = gmail_store(&[]);
+        assert_eq!(store.message_count(&account.id).unwrap(), 0);
+        let provider = Arc::new(EmptyInboxProvider { snapshots: Mutex::new(0), fetches: Mutex::new(0) });
+        let outcome = block_on(run_sync(store.clone(), provider.clone(), None, account.clone(), false));
+        assert_eq!(outcome.state, Some(SyncState::UpToDate));
+        assert_eq!(*provider.snapshots.lock().unwrap(), 0, "must not re-run download_full when checkpoint exists");
+        assert_eq!(*provider.fetches.lock().unwrap(), 1);
+        assert_eq!(store.checkpoint(&account.id).unwrap().as_deref(), Some("cp-2"));
+    }
+
+    #[test]
+    fn rejected_mail_op_marks_only_that_op_failed_and_continues_queue() {
+        struct RejectFirstProvider {
+            calls: Mutex<usize>,
+        }
+        impl MailProvider for RejectFirstProvider {
+            fn kind(&self) -> ProviderKind { ProviderKind::Imap }
+            fn probe(&self) -> BoxFuture<'_, Result<(), ProviderError>> { Box::pin(async { Ok(()) }) }
+            fn fetch_snapshot(&self, _account: &Account) -> BoxFuture<'_, Result<MailboxSnapshot, ProviderError>> {
+                Box::pin(async { Ok(MailboxSnapshot::default()) })
+            }
+            fn fetch_changes(&self, _account: &Account, checkpoint: &str) -> BoxFuture<'_, Result<RemoteChanges, ProviderError>> {
+                let cp = checkpoint.to_owned();
+                Box::pin(async move { Ok(RemoteChanges { checkpoint: Some(cp), ..Default::default() }) })
+            }
+            fn fetch_messages(&self, _account: &Account, _ids: &[ProviderId], _labels: &[Label]) -> BoxFuture<'_, Result<Vec<Message>, ProviderError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn apply(&self, _account: &Account, _op: &PendingOperation, _messages: &[Message], _labels: &[Label]) -> BoxFuture<'_, Result<AppliedChanges, ProviderError>> {
+                let mut calls = self.calls.lock().unwrap();
+                *calls += 1;
+                let n = *calls;
+                Box::pin(async move {
+                    if n == 1 {
+                        Err(ProviderError::Rejected("message missing".into()))
+                    } else {
+                        Ok(AppliedChanges::default())
+                    }
+                })
+            }
+            fn send(&self, _account: &Account, _draft: &Draft, _context: SendContext) -> BoxFuture<'_, Result<SentReceipt, ProviderError>> {
+                Box::pin(async { Err(ProviderError::Rejected("unused".into())) })
+            }
+            fn reconcile_send(&self, _account: &Account, _draft: &Draft) -> BoxFuture<'_, Result<SendOutcome, ProviderError>> {
+                Box::pin(async { Ok(SendOutcome::NotDelivered) })
+            }
+        }
+
+        let (store, account, _) = seeded();
+        let msgs = store.messages_for_account(&account.id).unwrap();
+        let first_id = msgs[0].id.clone();
+        let second_id = msgs[1].id.clone();
+        store.apply_change(&account.id, overlook_store::LocalChange::SetStarred { message_ids: vec![first_id], starred: true }).unwrap();
+        store.apply_change(&account.id, overlook_store::LocalChange::SetRead { message_ids: vec![second_id], read: false }).unwrap();
+
+        let provider = Arc::new(RejectFirstProvider { calls: Mutex::new(0) });
+        let outcome = block_on(run_sync(store.clone(), provider.clone(), None, account.clone(), false));
+        assert_eq!(outcome.state, Some(SyncState::UpToDate));
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.applied, 1);
+        let remaining = store.pending_operations(&account.id).unwrap();
+        assert_eq!(remaining.iter().filter(|op| op.state == OperationState::Pending).count(), 0, "second op was replayed instead of stalling behind the rejected one");
+        assert_eq!(remaining.iter().filter(|op| op.state == OperationState::Failed).count(), 1);
+    }
+
+    #[test]
+    fn sync_calendar_clears_syncing_state_when_projection_changes_mid_sync() {
+        struct ProjectionFlipCalendar {
+            store: Arc<Store>,
+            account: AccountId,
+        }
+        impl CalendarProvider for ProjectionFlipCalendar {
+            fn has_calendar_access(&self) -> bool { true }
+            fn list_calendars(&self, account: &Account) -> BoxFuture<'_, Result<Vec<Calendar>, ProviderError>> {
+                let cal = Calendar {
+                    id: CalendarId(format!("{}:cal:primary", account.id.0)),
+                    account_id: account.id.clone(),
+                    provider_id: Some(ProviderId("primary".into())),
+                    name: "Primary".into(),
+                    color: None,
+                    is_primary: true,
+                    can_edit: true,
+                    visible: true,
+                    sort_order: 0,
+                    default_reminders: vec![],
+                };
+                Box::pin(async move { Ok(vec![cal]) })
+            }
+            fn fetch_events(&self, _account: &Account, _calendar: &Calendar, _sync_token: Option<&str>) -> BoxFuture<'_, Result<overlook_provider::EventChanges, ProviderError>> {
+                // Simulate a concurrent timezone change in the store so apply_calendar_download returns Ok(false).
+                let target = if overlook_core::tz::current_definition() == overlook_core::tz::ZoneDefinition::Named("Asia/Tokyo".into()) {
+                    "America/New_York"
+                } else {
+                    "Asia/Tokyo"
+                };
+                let next = overlook_core::tz::ZoneDefinition::Named(target.into());
+                let _ = self.store.project_calendar_time_zone(&overlook_core::tz::current_zone(), &next);
+                let _ = &self.account;
+                Box::pin(async { Ok(overlook_provider::EventChanges::default()) })
+            }
+            fn respond(&self, _account: &Account, _calendar: &Calendar, _event: &Event, _response: ResponseStatus) -> BoxFuture<'_, Result<(), ProviderError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn create_event(&self, _account: &Account, _calendar: &Calendar, _event: &Event) -> BoxFuture<'_, Result<Event, ProviderError>> {
+                Box::pin(async { Err(ProviderError::Rejected("unused".into())) })
+            }
+            fn update_event(&self, _account: &Account, _calendar: &Calendar, _event: &Event) -> BoxFuture<'_, Result<Event, ProviderError>> {
+                Box::pin(async { Err(ProviderError::Rejected("unused".into())) })
+            }
+            fn delete_event(&self, _account: &Account, _calendar: &Calendar, _provider_id: &ProviderId) -> BoxFuture<'_, Result<(), ProviderError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let (store, account) = gmail_store(&[]);
+        set_calendar_status(&store, &account.id, &SyncState::UpToDate);
+        let cal = ProjectionFlipCalendar { store: store.clone(), account: account.id.clone() };
+        let mut outcome = SyncOutcome::default();
+        block_on(sync_calendar(&store, &cal, &account, &mut outcome));
+        assert_ne!(calendar_status(&store, &account.id), SyncState::Syncing);
+        assert_eq!(calendar_status(&store, &account.id), SyncState::UpToDate);
+    }
+
+    #[test]
+    fn reconcile_send_delivered_preserves_prefixed_id_conversation_and_threading() {
+        struct ReconcileDeliveredGmail;
+        impl MailProvider for ReconcileDeliveredGmail {
+            fn kind(&self) -> ProviderKind { ProviderKind::Gmail }
+            fn probe(&self) -> BoxFuture<'_, Result<(), ProviderError>> { Box::pin(async { Ok(()) }) }
+            fn fetch_snapshot(&self, _account: &Account) -> BoxFuture<'_, Result<MailboxSnapshot, ProviderError>> {
+                Box::pin(async { Ok(MailboxSnapshot::default()) })
+            }
+            fn fetch_changes(&self, _account: &Account, checkpoint: &str) -> BoxFuture<'_, Result<RemoteChanges, ProviderError>> {
+                let cp = checkpoint.to_owned();
+                Box::pin(async move { Ok(RemoteChanges { checkpoint: Some(cp), ..Default::default() }) })
+            }
+            fn fetch_messages(&self, _account: &Account, _ids: &[ProviderId], _labels: &[Label]) -> BoxFuture<'_, Result<Vec<Message>, ProviderError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn apply(&self, _account: &Account, _op: &PendingOperation, _messages: &[Message], _labels: &[Label]) -> BoxFuture<'_, Result<AppliedChanges, ProviderError>> {
+                Box::pin(async { Ok(AppliedChanges::default()) })
+            }
+            fn send(&self, _account: &Account, _draft: &Draft, _context: SendContext) -> BoxFuture<'_, Result<SentReceipt, ProviderError>> {
+                Box::pin(async { Err(ProviderError::Uncertain) })
+            }
+            fn reconcile_send(&self, _account: &Account, _draft: &Draft) -> BoxFuture<'_, Result<SendOutcome, ProviderError>> {
+                Box::pin(async { Ok(SendOutcome::Delivered(ProviderId("gmail-sent-42".into()))) })
+            }
+        }
+
+        let mut parent = gmail_message(10, true);
+        parent.conversation_id = ConversationId("gmail:j:thread-42".into());
+        parent.rfc_message_id = Some("<m2@northstar.example>".into());
+        parent.references = vec!["<m1@northstar.example>".into()];
+        let (store, account) = gmail_store(&[parent.clone()]);
+
+        let mut draft = Draft::new(account.id.clone(), DraftKind::Reply, now());
+        draft.to = vec![Address::named("Maya Chen", "maya@northstar.example")];
+        draft.subject = "Re: Thread".into();
+        draft.body_text = "Reply body".into();
+        draft.in_reply_to = Some(parent.id.clone());
+        store.save_draft(&draft).unwrap();
+        let op = store.queue_send(&draft).unwrap();
+
+        let provider = Arc::new(ReconcileDeliveredGmail);
+        let first = block_on(run_sync(store.clone(), provider.clone(), None, account.clone(), false));
+        assert_eq!(first.uncertain, vec!["Re: Thread".to_owned()]);
+        assert_eq!(store.draft(&draft.id).unwrap().unwrap().state, DraftState::Uncertain);
+        let _ = store.set_operation_state(&op.id, OperationState::Uncertain, Some("uncertain"));
+
+        let second = block_on(run_sync(store.clone(), provider, None, account.clone(), false));
+        assert_eq!(second.sent, vec!["Re: Thread".to_owned()]);
+        let sent = store.message(&MessageId::from("gmail:j:gmail-sent-42")).unwrap().expect("prefixed message id stored");
+        assert_eq!(sent.conversation_id, ConversationId("gmail:j:thread-42".into()));
+        assert_eq!(sent.in_reply_to.as_deref(), Some("<m2@northstar.example>"));
+        assert_eq!(sent.references, vec!["<m1@northstar.example>", "<m2@northstar.example>"]);
     }
 }

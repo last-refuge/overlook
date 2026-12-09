@@ -230,18 +230,20 @@ impl MailProvider for SampleProvider {
 
     fn search(&self, account: &Account, query: &str, limit: usize) -> BoxFuture<'_, Result<Vec<ProviderId>, ProviderError>> {
         let account = account.clone();
-        let needle = query.to_ascii_lowercase();
+        let query = query.to_owned();
         Box::pin(async move {
             self.require_online()?;
             self.sleep().await;
-            let snapshot = sample_mailbox(&account, overlook_core::time::now());
+            let parsed = overlook_core::search::parse_query(&query);
+            if parsed.is_empty() {
+                return Ok(Vec::new());
+            }
+            let now_ms = overlook_core::time::now();
+            let snapshot = sample_mailbox(&account, now_ms);
             let mut hits: Vec<&Message> = snapshot
                 .messages
                 .iter()
-                .filter(|m| {
-                    let hay = format!("{} {} {} {}", m.subject, m.from.email, m.from.name.clone().unwrap_or_default(), m.body.text.clone().unwrap_or_default()).to_ascii_lowercase();
-                    needle.split_whitespace().all(|w| hay.contains(w))
-                })
+                .filter(|m| parsed.matches_message(m, &account.email, &snapshot.labels, false, now_ms))
                 .collect();
             hits.sort_by_key(|m| std::cmp::Reverse(m.date));
             Ok(hits.into_iter().filter_map(|m| m.provider_id.clone()).take(limit).collect())
@@ -496,10 +498,60 @@ pub fn sent_message_with_font(
     if let Some(l) = sent_label {
         label_ids.insert(l.clone());
     }
+    let (reply_to_id, references) = if let Some(source) = in_reply_to {
+        let mut refs: Vec<String> = Vec::new();
+        let push_unique = |refs: &mut Vec<String>, candidate: &str| {
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty() && !refs.iter().any(|existing| existing == trimmed) {
+                refs.push(trimmed.to_owned());
+            }
+        };
+        for r in &source.references {
+            push_unique(&mut refs, r);
+        }
+        if refs.is_empty() {
+            if let Some(parent) = &source.in_reply_to {
+                push_unique(&mut refs, parent);
+            }
+        }
+        let rfc = source
+            .rfc_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(id) = &rfc {
+            push_unique(&mut refs, id);
+        }
+        (rfc, refs)
+    } else if let Some(original) = &draft.imported {
+        let mut refs: Vec<String> = Vec::new();
+        for r in &original.references {
+            let trimmed = r.trim();
+            if !trimmed.is_empty() && !refs.iter().any(|existing| existing == trimmed) {
+                refs.push(trimmed.to_owned());
+            }
+        }
+        let reply = original
+            .in_reply_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        (reply, refs)
+    } else {
+        (None, Vec::new())
+    };
+    let conversation_id = draft
+        .conversation_id
+        .clone()
+        .filter(|c| !c.0.is_empty())
+        .or_else(|| in_reply_to.map(|m| m.conversation_id.clone()).filter(|c| !c.0.is_empty()))
+        .unwrap_or_else(|| ConversationId(format!("{}:{}", account.id.0, ConversationId::generate().0)));
     Message {
-        id: MessageId::generate(),
+        id: MessageId(format!("{}:{}", account.id.0, provider_id.0)),
         account_id: account.id.clone(),
-        conversation_id: draft.conversation_id.clone().unwrap_or_else(ConversationId::generate),
+        conversation_id,
         provider_id: Some(provider_id.clone()),
         from: Address::named(&account.display_name, &account.email),
         to: draft.to.clone(),
@@ -516,8 +568,8 @@ pub fn sent_message_with_font(
         label_ids,
         attachments: Vec::new(),
         rfc_message_id: Some(rfc_id.to_owned()),
-        in_reply_to: None,
-        references: Vec::new(),
+        in_reply_to: reply_to_id,
+        references,
         category: None,
         is_important: false,
         focus_override: None,
@@ -790,5 +842,22 @@ mod tests {
         assert_eq!(block_on(reopened.reconcile_send(&account(), &draft)), Ok(SendOutcome::Unknown));
         let other = Draft::new(AccountId::from("sample"), DraftKind::New, 0);
         assert_eq!(block_on(p.reconcile_send(&account(), &other)), Ok(SendOutcome::NotDelivered));
+    }
+
+    #[test]
+    fn sent_message_preserves_prefixed_ids_and_reply_threading() {
+        let acct = account();
+        let mut parent = sample_mailbox(&acct, overlook_core::time::now()).messages.remove(0);
+        parent.rfc_message_id = Some("<m2@northstar.example>".into());
+        parent.references = vec!["<m1@northstar.example>".into()];
+        let mut draft = Draft::new(acct.id.clone(), DraftKind::Reply, 0);
+        draft.to = vec![Address::named("Maya Chen", "maya@northstar.example")];
+        draft.in_reply_to = Some(parent.id.clone());
+
+        let sent = sent_message(&acct, &draft, Some(&parent), &ProviderId("sent-42".into()), "<m3@overlook.sample>", None, 123);
+        assert_eq!(sent.id, MessageId::from("sample:sent-42"));
+        assert_eq!(sent.conversation_id, parent.conversation_id);
+        assert_eq!(sent.in_reply_to.as_deref(), Some("<m2@northstar.example>"));
+        assert_eq!(sent.references, vec!["<m1@northstar.example>", "<m2@northstar.example>"]);
     }
 }

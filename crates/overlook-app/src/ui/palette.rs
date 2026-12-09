@@ -105,6 +105,15 @@ impl MailWindow {
             entry("Go to Mail", hint(ShortcutAction::SwitchToMail), PaletteCommand::Module(Module::Mail)),
             entry("Go to Calendar", hint(ShortcutAction::SwitchToCalendar), PaletteCommand::Module(Module::Calendar)),
             entry("Go to Contacts", hint(ShortcutAction::SwitchToContacts), PaletteCommand::Module(Module::Contacts)),
+            entry(
+                if self.is_sidebar_collapsed() {
+                    "Show navigation sidebar"
+                } else {
+                    "Hide navigation sidebar"
+                },
+                hint(ShortcutAction::ToggleSidebar),
+                action(Box::new(ToggleSidebar)),
+            ),
             entry("Quit Overlook", hint(ShortcutAction::Quit), action(Box::new(QuitOverlook))),
         ];
         if !self.is_message_window() && self.renamable_open_folder().is_some() {

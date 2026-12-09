@@ -19,6 +19,7 @@ const COMMAND_ICON_SIZE: f32 = 20.;
 const COMMAND_LABEL_GAP: f32 = 6.;
 const TOOLBAR_GAP: f32 = 2.;
 const MAC_BRAND_WIDTH: f32 = 132.;
+const SIDEBAR_TOGGLE_SLOT: f32 = 36. + TOOLBAR_GAP + 5. + TOOLBAR_GAP;
 
 /// The other things the split New button can make, beside the module's own.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -591,10 +592,34 @@ impl MailWindow {
         let p = *cx.palette();
         let macos = cfg!(target_os = "macos");
         let command_width = if macos {
-            width - px(MAC_BRAND_WIDTH + TOOLBAR_GAP)
+            width - px(MAC_BRAND_WIDTH + TOOLBAR_GAP + SIDEBAR_TOGGLE_SLOT)
         } else {
-            width
+            width - px(SIDEBAR_TOGGLE_SLOT)
         };
+        let collapsed = self.is_sidebar_collapsed();
+        let sidebar_label = if collapsed {
+            "Show navigation sidebar"
+        } else {
+            "Hide navigation sidebar"
+        };
+        let sidebar_toggle = Button::new("toolbar-sidebar-toggle")
+            .ghost()
+            .small()
+            .h(px(HEADER_CONTROL_HEIGHT))
+            .w(px(36.))
+            .toggled(collapsed)
+            .when(collapsed, |b| b.bg(p.selection))
+            .icon(
+                icon(if collapsed {
+                    "panel-left-open"
+                } else {
+                    "panel-left-close"
+                })
+                .size(px(18.)),
+            )
+            .accessibility_label(sidebar_label)
+            .tooltip(self.tooltip_with_hint(sidebar_label, ShortcutAction::ToggleSidebar))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)));
         let compact = command_width < px(1160.);
         let layout = self.toolbar_layouts.layout(self.module.into());
         // Labels are measured in the buttons' own font, so the strip shows every command
@@ -695,6 +720,15 @@ impl MailWindow {
                         .child("Overlook"),
                 )
             })
+            .child(sidebar_toggle)
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(1.))
+                    .h(px(22.))
+                    .mx(px(2.))
+                    .bg(p.divider),
+            )
             .children(items)
             .child(
                 div()

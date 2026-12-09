@@ -5,7 +5,7 @@
 //! of its folder windows. It reloads them when a sync or a local change lands, and it passes
 //! preference changes (Favorites, account order, …) along so every sidebar agrees.
 
-use super::composer_window::{WindowOwner, WindowSetup};
+use super::composer_window::{WeakWindowOwner, WindowOwner, WindowSetup};
 use super::*;
 
 pub(super) struct FolderWindow {
@@ -17,24 +17,57 @@ pub(super) struct FolderWindow {
 }
 
 impl MailWindow {
+    pub(super) fn is_detached(&self) -> bool {
+        self.composer_owner.is_some()
+            || self.folder_owner.is_some()
+            || self.message_owner.is_some()
+    }
+
+    pub(crate) fn rebind_owner(&mut self, owner: WeakWindowOwner) {
+        if self.composer_owner.is_some() {
+            self.composer_owner = Some(owner.clone());
+        }
+        if self.folder_owner.is_some() {
+            self.folder_owner = Some(owner.clone());
+        }
+        if self.message_owner.is_some() {
+            self.message_owner = Some(owner);
+        }
+    }
+
     /// The main window this window belongs to, if it is a composer, folder or message window.
     pub(super) fn window_owner(&self) -> Option<WindowOwner> {
         self.composer_owner
-            .clone()
-            .or_else(|| self.folder_owner.clone())
-            .or_else(|| self.message_owner.clone())
+            .as_ref()
+            .or(self.folder_owner.as_ref())
+            .or(self.message_owner.as_ref())
+            .and_then(WeakWindowOwner::upgrade)
+    }
+
+    /// Resolves the currently live main window for a detached window, falling back to
+    /// `Lifecycle::live_main` if the originating main window closed and reopened.
+    pub(super) fn live_window_owner(&self, cx: &App) -> Option<WindowOwner> {
+        if !self.is_detached() {
+            return None;
+        }
+        if crate::lifecycle::has_lifecycle(cx) {
+            return crate::lifecycle::live_main(cx).map(|(parent, window)| WindowOwner { parent, window });
+        }
+        self.window_owner()
     }
 
     /// Opens `view` of `account` in a window of its own, or brings an open one forward.
     /// Folder windows always belong to the main window, even when opened from another
     /// folder window.
     pub(crate) fn open_folder_window(&mut self, account: AccountId, view: MailboxView, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(owner) = self.window_owner() {
-            let parent = owner.parent.clone();
-            let opened = owner
-                .window
-                .update(cx, |_, window, cx| parent.update(cx, |this, cx| this.open_folder_window(account.clone(), view.clone(), window, cx)))
-                .is_ok();
+        if self.is_detached() {
+            let opened = self.live_window_owner(cx).is_some_and(|owner| {
+                let parent = owner.parent.clone();
+                owner
+                    .window
+                    .update(cx, |_, window, cx| parent.update(cx, |this, cx| this.open_folder_window(account.clone(), view.clone(), window, cx)))
+                    .is_ok()
+            });
             if !opened {
                 crate::ui::toast(window, cx, crate::notify::Level::Warning, "Open the main Overlook window to open folders in new windows.");
             }
@@ -110,13 +143,16 @@ impl MailWindow {
     /// which keeps the list of folder windows.
     pub(super) fn follow_renamed_folder_in_other_windows(&mut self, account: &AccountId, old: &LabelId, new: &LabelId, cx: &mut Context<Self>) {
         let (account, old, new) = (account.clone(), old.clone(), new.clone());
-        if let Some(owner) = self.folder_owner.clone() {
-            cx.defer(move |cx| {
-                owner.parent.update(cx, |main, cx| {
-                    main.follow_view(&account, &old, &new);
-                    main.retarget_folder_windows(&account, &old, &new, cx);
+        if self.folder_owner.is_some() {
+            if let Some(owner) = self.live_window_owner(cx) {
+                let parent = owner.parent;
+                cx.defer(move |cx| {
+                    parent.update(cx, |main, cx| {
+                        main.follow_view(&account, &old, &new);
+                        main.retarget_folder_windows(&account, &old, &new, cx);
+                    });
                 });
-            });
+            }
             return;
         }
         self.retarget_folder_windows(&account, &old, &new, cx);
@@ -177,23 +213,43 @@ impl MailWindow {
     pub(crate) fn share_prefs(&self, cx: &mut Context<Self>) {
         let prefs = self.prefs.clone();
         let account_prefs = self.account_prefs.clone();
-        if let Some(owner) = self.folder_owner.as_ref().or(self.message_owner.as_ref()) {
-            let parent = owner.parent.clone();
-            cx.defer(move |cx| {
-                parent.update(cx, |this, cx| {
-                    this.adopt_prefs(prefs, account_prefs, cx);
-                    this.share_prefs(cx);
+        if self.is_detached() {
+            if let Some(owner) = self.live_window_owner(cx) {
+                let parent = owner.parent;
+                cx.defer(move |cx| {
+                    parent.update(cx, |this, cx| {
+                        this.adopt_prefs(prefs, account_prefs, cx);
+                        this.share_prefs(cx);
+                    });
                 });
-            });
+            } else {
+                let me = cx.entity_id();
+                let editors = crate::lifecycle::other_editors(me, cx);
+                if !editors.is_empty() {
+                    cx.defer(move |cx| {
+                        for editor in editors {
+                            editor
+                                .update(cx, |this, cx| this.adopt_prefs(prefs.clone(), account_prefs.clone(), cx))
+                                .ok();
+                        }
+                    });
+                }
+            }
             return;
         }
-        let editors: Vec<WeakEntity<MailWindow>> = self
+        let me = cx.entity_id();
+        let mut editors: Vec<WeakEntity<MailWindow>> = self
             .folder_windows
             .iter()
             .map(|f| f.editor.clone())
             .chain(self.message_windows.iter().map(|m| m.editor.clone()))
             .chain(self.detached_composers.values().map(|d| d.editor.clone()))
             .collect();
+        for editor in crate::lifecycle::other_editors(me, cx) {
+            if !editors.iter().any(|e| e.entity_id() == editor.entity_id()) {
+                editors.push(editor);
+            }
+        }
         if editors.is_empty() {
             return;
         }
@@ -208,9 +264,13 @@ impl MailWindow {
     /// counts, so every window must agree. A folder window sends it through the main window.
     pub(crate) fn share_focused_inbox(&self, cx: &mut Context<Self>) {
         let enabled = self.focused_enabled;
-        let targets: Vec<WeakEntity<MailWindow>> = match &self.folder_owner {
-            Some(owner) => vec![owner.parent.downgrade()],
-            None => self.folder_windows.iter().map(|f| f.editor.clone()).collect(),
+        let targets: Vec<WeakEntity<MailWindow>> = if self.folder_owner.is_some() {
+            self.live_window_owner(cx)
+                .into_iter()
+                .map(|owner| owner.parent.downgrade())
+                .collect()
+        } else {
+            self.folder_windows.iter().map(|f| f.editor.clone()).collect()
         };
         cx.defer(move |cx| {
             for target in targets {
@@ -240,6 +300,9 @@ impl MailWindow {
         let shortcuts_changed = self.prefs.shortcuts != prefs.shortcuts;
         self.prefs = prefs;
         self.account_prefs = account_prefs;
+        if self.prefs.prefer_plain_text {
+            self.prerender = None;
+        }
         if fonts_changed && crate::theme::current_fonts(cx) != self.prefs.fonts {
             crate::theme::apply_fonts(&self.prefs.fonts, cx);
         }
@@ -273,19 +336,21 @@ impl MailWindow {
     /// In a folder or message window, runs `f` in the main window instead and brings that window
     /// forward. Returns false in the main window, where the caller does the work itself.
     pub(super) fn in_main_window(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut MailWindow, &mut Window, &mut Context<MailWindow>) + 'static) -> bool {
-        let Some(owner) = self.folder_owner.clone().or_else(|| self.message_owner.clone()) else {
+        if self.folder_owner.is_none() && self.message_owner.is_none() {
             return false;
-        };
-        let parent = owner.parent.clone();
-        cx.defer(move |cx| {
-            owner
-                .window
-                .update(cx, |_, window, cx| {
-                    window.activate_window();
-                    parent.update(cx, |this, cx| f(this, window, cx));
-                })
-                .ok();
-        });
+        }
+        if let Some(owner) = self.live_window_owner(cx) {
+            let parent = owner.parent;
+            cx.defer(move |cx| {
+                owner
+                    .window
+                    .update(cx, |_, window, cx| {
+                        window.activate_window();
+                        parent.update(cx, |this, cx| f(this, window, cx));
+                    })
+                    .ok();
+            });
+        }
         true
     }
 }

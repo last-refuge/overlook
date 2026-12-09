@@ -45,6 +45,14 @@ struct ReminderPanel {
     view: WeakEntity<ReminderWindow>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum AfterShow {
+    Request(Request),
+    OpenReminderEvent(EventId),
+    #[allow(dead_code)]
+    OpenSettings(crate::ui::SettingsPage),
+}
+
 struct Lifecycle {
     store: Arc<Store>,
     sample: SampleProvider,
@@ -64,8 +72,8 @@ struct Lifecycle {
     reminders: Inbox,
     reminder_prefs: reminders::Preferences,
     reminder_wake: Arc<tokio::sync::Notify>,
-    /// Requests waiting for the window to be shown: a mailto link while hidden.
-    after_show: Vec<Request>,
+    /// Requests waiting for the window to be shown: a mailto link, reminder click, or settings.
+    after_show: Vec<AfterShow>,
     /// Every mail window can own a draft that must be saved before Quit.
     editors: Vec<(AnyWindowHandle, WeakEntity<MailWindow>)>,
     replaced_noticed: bool,
@@ -135,6 +143,70 @@ pub fn add_editor(window: AnyWindowHandle, editor: WeakEntity<MailWindow>, cx: &
     }
 }
 
+pub(crate) fn has_lifecycle(cx: &App) -> bool {
+    cx.has_global::<Lifecycle>()
+}
+
+/// Returns the currently visible, live main window and its handle, if one is open.
+pub(crate) fn live_main(cx: &App) -> Option<(Entity<MailWindow>, AnyWindowHandle)> {
+    let l = cx.try_global::<Lifecycle>()?;
+    if l.hidden {
+        return None;
+    }
+    let main = l.main.as_ref()?;
+    let view = main.view.upgrade()?;
+    Some((view, main.window))
+}
+
+/// Returns the active single-flight sync owner (the main window or its retained controller
+/// while detached editors keep the app open).
+pub(crate) fn sync_owner(cx: &App) -> Option<Entity<MailWindow>> {
+    cx.try_global::<Lifecycle>()?.sync_view.clone()
+}
+
+/// Returns weak handles to all open mail windows other than `exclude`.
+pub(crate) fn other_editors(exclude: EntityId, cx: &App) -> Vec<WeakEntity<MailWindow>> {
+    let Some(l) = cx.try_global::<Lifecycle>() else {
+        return Vec::new();
+    };
+    l.editors
+        .iter()
+        .filter_map(|(_, editor)| (editor.entity_id() != exclude).then(|| editor.clone()))
+        .collect()
+}
+
+fn rebind_detached_editors(
+    main_window: AnyWindowHandle,
+    main_view: &Entity<MailWindow>,
+    cx: &mut App,
+) {
+    let editors = cx.global::<Lifecycle>().editors.clone();
+    let weak_owner = crate::ui::WeakWindowOwner::new(main_view.downgrade(), main_window);
+    let mut adopted_composers = Vec::new();
+    for (editor_window, editor_weak) in editors {
+        if editor_window.window_id() == main_window.window_id() {
+            continue;
+        }
+        let Some(editor) = editor_weak.upgrade() else {
+            continue;
+        };
+        let draft_id = editor.update(cx, |this, _| {
+            this.rebind_owner(weak_owner.clone());
+            this.detached_composer_draft_id()
+        });
+        if let Some(id) = draft_id {
+            adopted_composers.push((id, editor_window, editor_weak));
+        }
+    }
+    if !adopted_composers.is_empty() {
+        main_view.update(cx, |main, cx| {
+            for (id, win, editor) in adopted_composers {
+                main.adopt_detached_composer(id, win, editor, cx);
+            }
+        });
+    }
+}
+
 struct MailStartup {
     store: Arc<Store>,
     sample: SampleProvider,
@@ -185,6 +257,9 @@ fn open_main(hidden: bool, cx: &mut App) -> anyhow::Result<()> {
     let lifecycle = cx.global_mut::<Lifecycle>();
     lifecycle.sync_view = Some(view.clone());
     lifecycle.main = Some(Main { window, view: view.downgrade() });
+    if !hidden {
+        rebind_detached_editors(window, &view, cx);
+    }
     crate::single_instance::wake();
     Ok(())
 }
@@ -250,18 +325,7 @@ fn go_hidden(cx: &mut App) {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn show_settings(page: crate::ui::SettingsPage, cx: &mut App) {
-    show(LaunchEnv::default(), cx);
-    let lifecycle = cx.global::<Lifecycle>();
-    if lifecycle.hidden || lifecycle.switching {
-        return;
-    }
-    if let Some((window, view)) = lifecycle.main.as_ref().and_then(|main| {
-        main.view.upgrade().map(|view| (main.window, view))
-    }) {
-        let _ = window.update(cx, |_, window, cx| {
-            view.update(cx, |this, cx| this.open_settings(page, window, cx));
-        });
-    }
+    dispatch_after_show(AfterShow::OpenSettings(page), cx);
 }
 
 /// Brings Overlook forward on the launch's desktop: the main window, opened again if it was
@@ -492,17 +556,75 @@ fn serve(request: Request, cx: &mut App) {
         request @ (Request::SyncNow | Request::ReloadTheme) if l.main.is_none() => {
             with_sync_owner(cx, |this, window, cx| this.serve_launch(request, window, cx));
         }
-        Request::Mailto(_) if l.hidden || l.switching || l.main.is_none() => {
-            l.after_show.push(request);
+        Request::Mailto(_)
+            if should_queue_after_show(
+                l.hidden,
+                l.switching,
+                l.main.as_ref().is_some_and(|m| m.view.upgrade().is_some()),
+            ) =>
+        {
+            l.after_show.push(AfterShow::Request(request));
             show(LaunchEnv::default(), cx);
         }
         request => serve_in_main(request, cx),
     }
 }
 
+fn should_queue_after_show(hidden: bool, switching: bool, has_live_main: bool) -> bool {
+    hidden || switching || !has_live_main
+}
+
+fn enqueue_or_dispatch(
+    queue: &mut Vec<AfterShow>,
+    hidden: bool,
+    switching: bool,
+    has_live_main: bool,
+    item: AfterShow,
+) -> Option<AfterShow> {
+    if should_queue_after_show(hidden, switching, has_live_main) {
+        queue.push(item);
+        None
+    } else {
+        Some(item)
+    }
+}
+
+fn dispatch_after_show(item: AfterShow, cx: &mut App) {
+    if !cx.has_global::<Lifecycle>() {
+        return;
+    }
+    let immediate = {
+        let l = cx.global_mut::<Lifecycle>();
+        let has_live_main = l.main.as_ref().is_some_and(|m| m.view.upgrade().is_some());
+        enqueue_or_dispatch(&mut l.after_show, l.hidden, l.switching, has_live_main, item)
+    };
+    show(LaunchEnv::default(), cx);
+    if let Some(item) = immediate {
+        serve_after_show_item(item, cx);
+    }
+}
+
 fn serve_after_show(cx: &mut App) {
-    for request in std::mem::take(&mut cx.global_mut::<Lifecycle>().after_show) {
-        serve_in_main(request, cx);
+    for item in std::mem::take(&mut cx.global_mut::<Lifecycle>().after_show) {
+        serve_after_show_item(item, cx);
+    }
+}
+
+fn serve_after_show_item(item: AfterShow, cx: &mut App) {
+    match item {
+        AfterShow::Request(request) => serve_in_main(request, cx),
+        AfterShow::OpenReminderEvent(id) => {
+            let Some((view, window)) = live_main(cx) else { return };
+            let _ = window.update(cx, |_, window, cx| {
+                view.update(cx, |this, cx| this.show_event_in_calendar(id, window, cx));
+            });
+        }
+        AfterShow::OpenSettings(page) => {
+            let Some((view, window)) = live_main(cx) else { return };
+            let _ = window.update(cx, |_, window, cx| {
+                view.update(cx, |this, cx| this.open_settings(page, window, cx));
+            });
+        }
     }
 }
 
@@ -669,7 +791,66 @@ fn change_reminders(cx: &mut App, change: impl FnOnce(&mut Inbox) -> bool) -> bo
 }
 
 pub(crate) fn open_reminder_event(id: EventId, cx: &mut App) {
-    show(LaunchEnv::default(), cx);
-    let Some((window, view)) = cx.global::<Lifecycle>().main.as_ref().map(|m| (m.window, m.view.clone())) else { return };
-    let _ = window.update(cx, |_, window, cx| view.update(cx, |this, cx| this.show_event_in_calendar(id, window, cx)));
+    dispatch_after_show(AfterShow::OpenReminderEvent(id), cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{enqueue_or_dispatch, should_queue_after_show, AfterShow};
+    use crate::single_instance::Request;
+    use crate::ui::SettingsPage;
+    use overlook_core::EventId;
+
+    #[test]
+    fn after_show_queues_when_main_is_missing_hidden_or_switching() {
+        assert!(should_queue_after_show(true, false, true));
+        assert!(should_queue_after_show(false, true, true));
+        assert!(should_queue_after_show(false, false, false));
+        assert!(!should_queue_after_show(false, false, true));
+
+        let mut queue = Vec::new();
+        let event_id = EventId::from("evt-1");
+
+        // Hidden: queued instead of dropped.
+        assert_eq!(
+            enqueue_or_dispatch(&mut queue, true, false, true, AfterShow::OpenReminderEvent(event_id.clone())),
+            None
+        );
+        // Switching windowing mode: queued in FIFO order.
+        assert_eq!(
+            enqueue_or_dispatch(&mut queue, false, true, false, AfterShow::OpenSettings(SettingsPage::General)),
+            None
+        );
+        // Main closed (`None`): queued.
+        assert_eq!(
+            enqueue_or_dispatch(
+                &mut queue,
+                false,
+                false,
+                false,
+                AfterShow::Request(Request::Mailto("mailto:test@example.com".into())),
+            ),
+            None
+        );
+
+        assert_eq!(
+            queue,
+            vec![
+                AfterShow::OpenReminderEvent(event_id),
+                AfterShow::OpenSettings(SettingsPage::General),
+                AfterShow::Request(Request::Mailto("mailto:test@example.com".into())),
+            ]
+        );
+
+        // Live, visible, steady-state main window: dispatches immediately without queueing.
+        let immediate = enqueue_or_dispatch(
+            &mut queue,
+            false,
+            false,
+            true,
+            AfterShow::OpenSettings(SettingsPage::About),
+        );
+        assert_eq!(immediate, Some(AfterShow::OpenSettings(SettingsPage::About)));
+        assert_eq!(queue.len(), 3);
+    }
 }
