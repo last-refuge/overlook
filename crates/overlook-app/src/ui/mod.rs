@@ -793,9 +793,9 @@ pub struct MailWindow {
     recent_moves: Vec<MailboxView>,
     /// When this window opened; mail older than this is never announced as new.
     session_started: i64,
-    /// Reply drafts discarded or closed empty while their first save was still running;
-    /// the save removes them again when it lands.
-    unwanted_drafts: HashSet<DraftId>,
+    /// Drafts discarded, closed empty or moved to another From account while a save of
+    /// them was still running; the save removes them again when it lands.
+    unwanted_drafts: Arc<Mutex<HashSet<DraftId>>>,
     /// The message list draws only the rows in view; it keeps the rows it was last given
     /// so a change re-measures just the rows that differ.
     list_state: ListState,
@@ -1245,7 +1245,7 @@ impl MailWindow {
             palette: None,
             recent_moves: Vec::new(),
             session_started: now(),
-            unwanted_drafts: HashSet::new(),
+            unwanted_drafts: Arc::new(Mutex::new(HashSet::new())),
             list_state: ListState::new(0, ListAlignment::Top, px(600.)),
             shown_rows: Default::default(),
             list_data_generation: 0,
@@ -4917,6 +4917,14 @@ impl MailWindow {
         self.save_new_draft_in_background(to_save, window, cx);
     }
 
+    pub(super) fn mark_draft_unwanted(&self, id: DraftId) {
+        self.unwanted_drafts.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
+    }
+
+    pub(super) fn is_draft_unwanted(&self, id: &DraftId) -> bool {
+        self.unwanted_drafts.lock().unwrap_or_else(|e| e.into_inner()).contains(id)
+    }
+
     /// Writes a draft that was just opened in the composer. Until it commits, the composer is
     /// not marked saved (nothing has been typed yet, so nothing can be lost).
     fn save_new_draft_in_background(&mut self, to_save: Draft, window: &mut Window, cx: &mut Context<Self>) {
@@ -4924,17 +4932,26 @@ impl MailWindow {
         let store = self.store.clone();
         let draft_id = to_save.id.clone();
         let draft_account = to_save.account_id.clone();
+        let outgoing_dir = self.outgoing_dir.clone();
+        let unwanted = self.unwanted_drafts.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_spawn(async move { store.save_editing_draft(&to_save) }).await;
+            let result = cx
+                .background_spawn(async move {
+                    composer::save_editing_draft_or_cleanup(&store, &outgoing_dir, &unwanted, &to_save)
+                })
+                .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if let Some(c) = this.composer.as_mut().filter(|c| c.draft.id == draft_id) { c.pending_saves = c.pending_saves.saturating_sub(1); }
                 match result {
-                    Ok(_) if this.unwanted_drafts.remove(&draft_id) => {
+                    Ok(false) => {
+                        this.reload_drafts(cx);
+                    }
+                    Ok(true) if this.is_draft_unwanted(&draft_id) => {
                         let _ = this.store.delete_draft(&draft_account, &draft_id);
                         this.forget_staged_files(&draft_id);
                         this.reload_drafts(cx);
                     }
-                    Ok(_) => {
+                    Ok(true) => {
                         if let Some(c) = this.composer.as_mut().filter(|c| c.draft.id == draft_id && c.last_saved.is_none()) {
                             c.last_saved = Some(now());
                         }

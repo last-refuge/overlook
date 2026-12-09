@@ -10,7 +10,9 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{Disableable, Sizable};
 use overlook_core::compose::render_markdown;
 use overlook_core::recipients::{inline_suggestion, RecipientField, RecipientQuery};
+use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use gpui_kit::base::{h_flex, v_flex};
@@ -629,24 +631,50 @@ impl MailWindow {
         }
         let mut draft = c.draft.clone();
         let draft_id = draft.id.clone();
+        let draft_account = draft.account_id.clone();
+        let outgoing_dir = self.outgoing_dir.clone();
+        let unwanted = self.unwanted_drafts.clone();
         self.composer.as_mut().expect("the autosaved composer is open").pending_saves += 1;
         let store = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
                     draft.body_html = (!draft.body_text.trim().is_empty()).then(|| render_markdown(&draft.body_text));
-                    store.save_editing_draft(&draft).map(|_| ())
+                    save_editing_draft_or_cleanup(&store, &outgoing_dir, &unwanted, &draft)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                // Retired drafts (closed empty or switched to another From account) already
+                // get removed by the background save above; if marked between save and callback,
+                // clean up here too. Keep the id listed in case another autosave is still running.
+                if matches!(result, Ok(false)) {
+                    if let Some(c) = this.composer.as_mut().filter(|c| c.draft.id == draft_id) {
+                        c.pending_saves = c.pending_saves.saturating_sub(1);
+                    }
+                    this.reload_drafts(cx);
+                    this.notify_owner(cx);
+                    cx.notify();
+                    return;
+                }
+                if matches!(result, Ok(true)) && this.is_draft_unwanted(&draft_id) {
+                    if let Some(c) = this.composer.as_mut().filter(|c| c.draft.id == draft_id) {
+                        c.pending_saves = c.pending_saves.saturating_sub(1);
+                    }
+                    let _ = this.store.delete_draft(&draft_account, &draft_id);
+                    this.forget_staged_files(&draft_id);
+                    this.reload_drafts(cx);
+                    this.notify_owner(cx);
+                    cx.notify();
+                    return;
+                }
                 let Some(c) = this.composer.as_mut().filter(|c| c.draft.id == draft_id) else { return };
                 c.pending_saves = c.pending_saves.saturating_sub(1);
                 match result {
-                    Ok(()) if c.save_generation == generation => {
+                    Ok(_) if c.save_generation == generation => {
                         c.dirty = false;
                         c.last_saved = Some(now());
                     }
-                    Ok(()) => {}
+                    Ok(_) => {}
                     Err(e) => c.error = Some(format!("Couldn’t save on this device: {e}")),
                 }
                 this.reload_drafts(cx);
@@ -713,7 +741,7 @@ impl MailWindow {
             self.save_composer(window, cx);
             if let Some(c) = self.composer.take() {
                 if c.draft.is_empty() && c.last_saved.is_none() {
-                    self.unwanted_drafts.insert(c.draft.id.clone());
+                    self.mark_draft_unwanted(c.draft.id.clone());
                     self.forget_staged_files(&c.draft.id);
                 }
                 if c.draft.is_empty() && c.last_saved.is_some() {
@@ -796,35 +824,92 @@ impl MailWindow {
         }).detach();
     }
 
-    /// Switches the From account on a new message draft before sending, moving staged
-    /// attachments and retiring any draft already saved under the previous account.
+    /// Switches the From account on a new message draft before sending, copying staged
+    /// attachments off the UI thread and retiring any draft already saved under the previous account.
     pub(super) fn set_composer_account(&mut self, new_account: AccountId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.accounts.iter().find(|a| a.id == new_account).cloned() else { return };
         if self.composer.as_ref().is_none_or(|c| c.draft.kind != DraftKind::New || c.draft.account_id == target.id || c.attaching) {
             return;
         }
         self.sync_composer_fields(cx);
-        let (old_account, old_id, had_saved, had_pending, mut draft) = {
+        let (old_account, old_id, mut listed) = {
             let c = self.composer.as_ref().expect("checked above");
-            (c.draft.account_id.clone(), c.draft.id.clone(), c.last_saved.is_some(), c.pending_saves > 0, c.draft.clone())
+            let listed: Vec<DraftAttachment> = c.draft.attachments.iter().filter(|a| a.is_listed()).cloned().collect();
+            (c.draft.account_id.clone(), c.draft.id.clone(), listed)
+        };
+        let new_id = DraftId::generate();
+        if listed.is_empty() {
+            self.finish_set_composer_account(target, new_id, Vec::new(), window, cx);
+            return;
+        }
+        let new_dir = self.outgoing_dir.join(new_id.as_str());
+        if let Some(c) = self.composer.as_mut() {
+            c.attaching = true;
+            c.error = None;
+        }
+        cx.notify();
+        let copy_dir = new_dir.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let copied = cx
+                .background_spawn(async move {
+                    copy_staged_files(&mut listed, &copy_dir).map(|()| listed)
+                })
+                .await;
+            let updated = this.update_in(cx, |this, window, cx| {
+                let Some(c) = this.composer.as_mut().filter(|c| c.draft.id == old_id) else {
+                    let _ = std::fs::remove_dir_all(&new_dir);
+                    return;
+                };
+                c.attaching = false;
+                match copied {
+                    Ok(copied_attachments) => {
+                        this.finish_set_composer_account(target, new_id, copied_attachments, window, cx);
+                    }
+                    Err(name) => {
+                        let from = this.known_account(&old_account).map(|a| a.email).unwrap_or_default();
+                        if let Some(c) = this.composer.as_mut().filter(|c| c.draft.id == old_id) {
+                            c.error = Some(format!("Couldn’t move “{name}” to the new draft, so this message is still from {from}."));
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+            if updated.is_err() {
+                let _ = std::fs::remove_dir_all(&new_dir);
+            }
+        })
+        .detach();
+    }
+
+    fn finish_set_composer_account(
+        &mut self,
+        target: Account,
+        new_id: DraftId,
+        copied_attachments: Vec<DraftAttachment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_composer_fields(cx);
+        let Some((old_account, old_id, had_saved, had_pending, mut draft)) = self.composer.as_ref().map(|c| {
+            (
+                c.draft.account_id.clone(),
+                c.draft.id.clone(),
+                c.last_saved.is_some(),
+                c.pending_saves > 0,
+                c.draft.clone(),
+            )
+        }) else {
+            return;
         };
         if had_pending {
-            self.unwanted_drafts.insert(old_id.clone());
+            self.mark_draft_unwanted(old_id.clone());
         }
-        if had_saved {
+        if had_saved || had_pending {
             let _ = self.store.delete_draft(&old_account, &old_id);
         }
+        let _ = std::fs::remove_dir_all(self.outgoing_dir.join(old_id.as_str()));
 
-        let new_id = DraftId::generate();
-        let old_dir = self.outgoing_dir.join(old_id.as_str());
-        let new_dir = self.outgoing_dir.join(new_id.as_str());
-        // Move only listed (user-attached) files; signature images belong to the old account's signature.
-        draft.attachments.retain(DraftAttachment::is_listed);
-        let all_moved = move_staged_attachments(&mut draft.attachments, &new_dir);
-        if !had_pending && all_moved {
-            let _ = std::fs::remove_dir_all(&old_dir);
-        }
-
+        draft.attachments = copied_attachments;
         draft.id = new_id.clone();
         draft.account_id = target.id.clone();
         draft.provider_id = None;
@@ -875,7 +960,7 @@ impl MailWindow {
         self.sync_composer_fields(cx);
         let Some(c) = self.composer.as_mut() else { return };
         if c.attaching {
-            c.error = Some("Still attaching the original message’s files. Try again in a moment.".into());
+            c.error = Some("Still preparing attachments. Try again in a moment.".into());
             cx.notify();
             return;
         }
@@ -948,6 +1033,7 @@ impl MailWindow {
         let root_outgoing = self.outgoing_dir.clone();
         let outgoing_dir = root_outgoing.join(draft_id.as_str());
         let store = self.store.clone();
+        let unwanted = self.unwanted_drafts.clone();
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = receiver.await else {
                 this.update(cx, |this, cx| {
@@ -985,7 +1071,7 @@ impl MailWindow {
                             &this.outgoing_dir,
                             &draft_id,
                             added,
-                            this.unwanted_drafts.contains(&draft_id),
+                            this.is_draft_unwanted(&draft_id),
                         ) {
                             this.reload_drafts(cx);
                         }
@@ -994,7 +1080,8 @@ impl MailWindow {
                 cx.notify();
             });
             if updated.is_err() {
-                reconcile_detached_staged_attachments(&store, &root_outgoing, &draft_id, added_fallback, false);
+                let is_unwanted = unwanted.lock().unwrap_or_else(|e| e.into_inner()).contains(&draft_id);
+                reconcile_detached_staged_attachments(&store, &root_outgoing, &draft_id, added_fallback, is_unwanted);
             }
         })
         .detach();
@@ -1105,6 +1192,7 @@ impl MailWindow {
             Button::new("composer-from")
                 .ghost()
                 .small()
+                .disabled(c.attaching)
                 .px(px(6.))
                 .dropdown_caret(true)
                 .tooltip("Choose which account sends this message")
@@ -1196,6 +1284,7 @@ impl MailWindow {
                             Button::new(SharedString::from(format!("rm-att-{}", a.id)))
                                 .ghost()
                                 .xsmall()
+                                .disabled(attaching)
                                 .icon(icon("x").size(px(12.)))
                                 .on_click(cx.listener(move |this, _, window, cx| this.remove_attachment(id.clone(), window, cx))),
                         )
@@ -1243,7 +1332,7 @@ impl MailWindow {
                 .border_b_1().border_color(p.divider)
                 .child(Button::new("send").primary().label("Send").icon(icon("send").size(px(15.)))
                     .tooltip(self.tooltip_with_hint("Send", ShortcutAction::SendMessage)).on_click(cx.listener(|this, _, window, cx| this.send_composer(window, cx))))
-                .child(Button::new("attach").ghost().small().icon(icon("paperclip").size(px(16.)))
+                .child(Button::new("attach").ghost().small().disabled(c.attaching).icon(icon("paperclip").size(px(16.)))
                     .tooltip("Attach files").accessibility_label("Attach files")
                     .on_click(cx.listener(|this, _, window, cx| this.attach_files(window, cx))))
                 .child({
@@ -1710,6 +1799,9 @@ impl MailWindow {
     }
 
     fn remove_attachment(&mut self, id: AttachmentId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer.as_ref().is_none_or(|c| c.attaching) {
+            return;
+        }
         if let Some(c) = self.composer.as_mut() {
             if let Some(pos) = c.draft.attachments.iter().position(|a| a.id == id) {
                 let att = c.draft.attachments.remove(pos);
@@ -1818,43 +1910,63 @@ pub(super) fn stage_attachment(original: &str, content: &[u8], dir: &std::path::
     Ok(DraftAttachment { id, filename: name, mime_type: mime_type.into(), size_bytes: content.len() as u64, local_path: dest.to_string_lossy().to_string(), content_id })
 }
 
+/// Copies a draft's staged files into `new_dir`, each into its own private attachment folder,
+/// and points the attachments at the copies. All or nothing: when a file can't be copied,
+/// the copies made so far are removed, the attachments are left unchanged and the error is
+/// the file's name. The originals are never touched. Blocking.
+fn copy_staged_files(attachments: &mut [DraftAttachment], new_dir: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let mut copied = Vec::with_capacity(attachments.len());
+    for att in attachments.iter() {
+        let src = std::path::PathBuf::from(&att.local_path);
+        let file_name = src.file_name().map(|n| n.to_owned()).unwrap_or_else(|| std::ffi::OsString::from(&att.filename));
+        let folder = new_dir.join(att.id.as_str());
+        let dst = folder.join(file_name);
+        let ok = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder).is_ok()
+            && std::fs::copy(&src, &dst).is_ok()
+            && std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600)).is_ok();
+        if !ok {
+            let _ = std::fs::remove_dir_all(new_dir);
+            return Err(att.filename.clone());
+        }
+        copied.push(dst.to_string_lossy().into_owned());
+    }
+    for (att, path) in attachments.iter_mut().zip(copied) {
+        att.local_path = path;
+    }
+    Ok(())
+}
+
+/// Saves `draft` if it is still active, or deletes any persisted copy and staged files
+/// if the draft was marked unwanted (closed empty or retired by a From switch) while saving.
+/// Returns `Ok(true)` when saved and still wanted, `Ok(false)` when cleaned up.
+pub(super) fn save_editing_draft_or_cleanup(
+    store: &overlook_store::Store,
+    outgoing_dir: &std::path::Path,
+    unwanted_drafts: &Arc<Mutex<HashSet<DraftId>>>,
+    draft: &Draft,
+) -> overlook_store::Result<bool> {
+    let is_unwanted = || unwanted_drafts.lock().unwrap_or_else(|e| e.into_inner()).contains(&draft.id);
+    if is_unwanted() {
+        let _ = store.delete_draft(&draft.account_id, &draft.id);
+        let _ = std::fs::remove_dir_all(outgoing_dir.join(draft.id.as_str()));
+        return Ok(false);
+    }
+    store.save_editing_draft(draft)?;
+    if is_unwanted() {
+        let _ = store.delete_draft(&draft.account_id, &draft.id);
+        let _ = std::fs::remove_dir_all(outgoing_dir.join(draft.id.as_str()));
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 fn read_receipt_toggle_label(requested: bool) -> &'static str {
     if requested {
         overlook_core::read_receipt::REQUEST_READ_RECEIPT_ACTIVE_LABEL
     } else {
         overlook_core::read_receipt::REQUEST_READ_RECEIPT_LABEL
     }
-}
-
-fn move_staged_attachments(attachments: &mut [DraftAttachment], new_dir: &std::path::Path) -> bool {
-    if attachments.is_empty() {
-        return true;
-    }
-    if std::fs::create_dir_all(new_dir).is_err() {
-        return false;
-    }
-    let mut all_moved = true;
-    for att in attachments {
-        let src = std::path::PathBuf::from(&att.local_path);
-        let file_name = src
-            .file_name()
-            .map(|n| n.to_owned())
-            .unwrap_or_else(|| std::ffi::OsString::from(&att.filename));
-        let dst = new_dir.join(file_name);
-        if src != dst {
-            let moved = std::fs::rename(&src, &dst).is_ok()
-                || (std::fs::copy(&src, &dst).is_ok() && {
-                    let _ = std::fs::remove_file(&src);
-                    true
-                });
-            if moved {
-                att.local_path = dst.to_string_lossy().into_owned();
-            } else {
-                all_moved = false;
-            }
-        }
-    }
-    all_moved
 }
 
 fn remove_staged_attachment_files(added: &[DraftAttachment]) {
@@ -1907,10 +2019,39 @@ fn reconcile_detached_staged_attachments(
 
 #[cfg(test)]
 mod attachment_tests {
-    use super::{move_staged_attachments, prepare_attachments, reconcile_detached_staged_attachments, stage_attachment};
-    use overlook_core::{AccountId, Draft, DraftAttachment, DraftId, DraftState};
+    use super::{copy_staged_files, prepare_attachments, reconcile_detached_staged_attachments, save_editing_draft_or_cleanup, stage_attachment};
+    use overlook_core::{AccountId, Draft, DraftId, DraftState};
     use overlook_store::Store;
+    use std::collections::HashSet;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn changing_from_keeps_every_staged_file_when_one_cannot_be_copied() {
+        let root = tempfile::tempdir().unwrap();
+        let old_dir = root.path().join("old-draft");
+        let new_dir = root.path().join("new-draft");
+        let first = stage_attachment("notes.txt", b"first", &old_dir, 0, None, false).unwrap();
+        let second = stage_attachment("notes.txt", b"second", &old_dir, 0, None, false).unwrap();
+        let mut missing = stage_attachment("gone.txt", b"gone", &old_dir, 0, None, false).unwrap();
+        std::fs::remove_file(&missing.local_path).unwrap();
+        missing.local_path = old_dir.join("nowhere").join("gone.txt").to_string_lossy().into_owned();
+
+        let mut attachments = vec![first.clone(), second.clone(), missing.clone()];
+        assert_eq!(copy_staged_files(&mut attachments, &new_dir), Err("gone.txt".to_owned()));
+        assert_eq!(attachments.iter().map(|a| &a.local_path).collect::<Vec<_>>(), [&first.local_path, &second.local_path, &missing.local_path]);
+        assert_eq!(std::fs::read(&first.local_path).unwrap(), b"first", "the original is kept");
+        assert!(!new_dir.exists(), "partial copies are removed");
+
+        // Two files with the same name keep their own folders and private permissions.
+        let mut attachments = vec![first.clone(), second.clone()];
+        copy_staged_files(&mut attachments, &new_dir).unwrap();
+        assert!(attachments.iter().all(|a| a.local_path.starts_with(new_dir.to_str().unwrap())));
+        assert_eq!(std::fs::metadata(&attachments[0].local_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&attachments[1].local_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&attachments[0].local_path).unwrap(), b"first");
+        assert_eq!(std::fs::read(&attachments[1].local_path).unwrap(), b"second");
+    }
 
     #[test]
     fn attachments_are_copied_privately_with_clean_names_and_limits() {
@@ -1967,40 +2108,45 @@ mod attachment_tests {
     }
 
     #[test]
-    fn move_staged_attachments_preserves_original_when_rename_and_copy_fail() {
+    fn retired_draft_autosave_cleans_up_without_a_live_window() {
         let root = tempfile::tempdir().unwrap();
-        let old_dir = root.path().join("old-draft");
-        let new_dir = root.path().join("new-draft");
-        std::fs::create_dir_all(&old_dir).unwrap();
+        let outgoing = root.path().join("outgoing");
+        let store = Store::open_in_memory().unwrap();
+        let acct = AccountId::from("acct");
+        store
+            .upsert_account(&overlook_core::Account {
+                id: acct.clone(),
+                display_name: "Test".into(),
+                email: "test@example.com".into(),
+                provider: overlook_core::ProviderKind::Local,
+                created_at: 1,
+            })
+            .unwrap();
+        let unwanted = Arc::new(Mutex::new(HashSet::new()));
 
-        let ok_src = old_dir.join("good.txt");
-        std::fs::write(&ok_src, b"hello").unwrap();
-        let missing_src = old_dir.join("missing.txt");
+        // Active draft saves cleanly and keeps its staged files.
+        let mut active = Draft::new(acct.clone(), overlook_core::DraftKind::New, 1_000);
+        active.subject = "Active".into();
+        let active_dir = outgoing.join(active.id.as_str());
+        let att_active = stage_attachment("active.txt", b"ok", &active_dir, 0, None, false).unwrap();
+        active.attachments.push(att_active.clone());
+        assert!(save_editing_draft_or_cleanup(&store, &outgoing, &unwanted, &active).unwrap());
+        assert!(store.draft(&active.id).unwrap().is_some());
+        assert!(std::path::Path::new(&att_active.local_path).exists());
 
-        let mut attachments = vec![
-            DraftAttachment {
-                id: overlook_core::AttachmentId::generate(),
-                filename: "good.txt".into(),
-                mime_type: "text/plain".into(),
-                size_bytes: 5,
-                local_path: ok_src.to_string_lossy().into_owned(),
-                content_id: None,
-            },
-            DraftAttachment {
-                id: overlook_core::AttachmentId::generate(),
-                filename: "missing.txt".into(),
-                mime_type: "text/plain".into(),
-                size_bytes: 5,
-                local_path: missing_src.to_string_lossy().into_owned(),
-                content_id: None,
-            },
-        ];
+        // Draft retired into `unwanted_drafts` (even after being previously saved and with a closed window)
+        // removes any persisted row and staged files rather than resurrecting the old-account draft.
+        let mut retired = Draft::new(acct, overlook_core::DraftKind::New, 2_000);
+        retired.subject = "Old From".into();
+        let retired_dir = outgoing.join(retired.id.as_str());
+        let att_retired = stage_attachment("old.txt", b"bye", &retired_dir, 0, None, false).unwrap();
+        retired.attachments.push(att_retired.clone());
+        store.save_editing_draft(&retired).unwrap();
+        unwanted.lock().unwrap().insert(retired.id.clone());
 
-        let all_moved = move_staged_attachments(&mut attachments, &new_dir);
-        assert!(!all_moved);
-        assert_eq!(attachments[0].local_path, new_dir.join("good.txt").to_string_lossy());
-        assert_eq!(attachments[1].local_path, missing_src.to_string_lossy());
-        assert!(old_dir.exists(), "old_dir must not be deleted on partial move failure");
+        assert!(!save_editing_draft_or_cleanup(&store, &outgoing, &unwanted, &retired).unwrap());
+        assert!(store.draft(&retired.id).unwrap().is_none());
+        assert!(!retired_dir.exists());
     }
 
     #[test]

@@ -363,7 +363,7 @@ impl MailWindow {
         if let Some(c) = self.composer.take() {
             if c.draft.is_empty() {
                 if c.last_saved.is_none() {
-                    self.unwanted_drafts.insert(c.draft.id.clone());
+                    self.mark_draft_unwanted(c.draft.id.clone());
                 }
                 if let Err(e) = self.store.delete_draft(&c.draft.account_id, &c.draft.id) {
                     self.composer = Some(c);
