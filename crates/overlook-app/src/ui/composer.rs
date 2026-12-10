@@ -1163,10 +1163,13 @@ impl MailWindow {
         let p = *cx.palette();
         let Some(c) = self.composer.as_ref() else { return div().into_any_element() };
         let inline = self.composer_is_inline();
-        let extra_headers = (if c.show_headers { 80. } else { 0. }) + (if c.show_cc { 40. } else { 0. }) + (if c.show_bcc { 40. } else { 0. });
-        let editor_height = if inline {
-            (self.reader_scroll.bounds().size.height - px(200. + extra_headers + if c.signature_view.is_some() { 100. } else { 0. })).min(px(220.)).max(px(96.))
-        } else { (c.scroll.bounds().size.height - px(220. + extra_headers)).min(px(420.)).max(px(160.)) };
+        let extra_headers = (if c.show_headers { 80. } else { 0. })
+            + (if c.show_cc { 40. } else { 0. })
+            + (if c.show_bcc { 40. } else { 0. });
+        let inline_editor_height = (self.reader_scroll.bounds().size.height
+            - px(200. + extra_headers + if c.signature_view.is_some() { 100. } else { 0. }))
+        .min(px(220.))
+        .max(px(96.));
         let saved_text = match (c.dirty || c.pending_saves > 0, c.last_saved) {
             (true, _) => "Saving…".to_owned(),
             (false, Some(ts)) => {
@@ -1228,6 +1231,7 @@ impl MailWindow {
         };
         let field_row = |label: &'static str, input: AnyElement| {
             h_flex()
+                .flex_none()
                 .items_center()
                 .gap(px(8.))
                 .px(px(16.))
@@ -1240,6 +1244,7 @@ impl MailWindow {
 
         let mut suggestions: Option<Div> = c.recipient_query.as_ref().filter(|_| !c.suggestions.is_empty()).map(|query| {
             h_flex()
+                .flex_none()
                 .flex_wrap()
                 .gap(px(6.))
                 .px(px(80.))
@@ -1261,6 +1266,7 @@ impl MailWindow {
         // Images embedded in the quoted original are part of the quote, not files to list.
         let attachments: Option<Div> = (c.draft.attachments.iter().any(DraftAttachment::is_listed) || attaching).then(|| {
             h_flex()
+                .flex_none()
                 .flex_wrap()
                 .items_center()
                 .gap(px(8.))
@@ -1378,10 +1384,11 @@ impl MailWindow {
             .children(error)
             .child(v_flex().id("composer-content").min_h_0()
                 .when(!inline, |d| d.flex_1().overflow_y_scroll().track_scroll(&c.scroll))
-                .child(v_flex().flex_none().h_auto().min_h_full()
+                .child(v_flex().w_full().flex_none().h_auto().min_h_full()
             .when(!inline || c.show_headers, |d| d.child(field_row("From", from_element)))
             .child(
                 h_flex()
+                    .flex_none()
                     .items_center()
                     .gap(px(8.))
                     .px(px(16.))
@@ -1420,10 +1427,13 @@ impl MailWindow {
             .child(if c.preview {
                 div()
                     .id("composer-preview")
-                    .when(inline, |d| d.flex_none().h(editor_height))
-                    .when(!inline, |d| d.flex_none().h(editor_height))
-                    .overflow_y_scroll()
-                    .track_scroll(&c.preview_scroll)
+                    .when(inline, |d| {
+                        d.flex_none()
+                            .h(inline_editor_height)
+                            .overflow_y_scroll()
+                            .track_scroll(&c.preview_scroll)
+                    })
+                    .when(!inline, |d| d.flex_1().min_h(px(200.)))
                     .px(px(16.))
                     .py(px(12.))
                     .text_size(crate::ui::ui_px(15.))
@@ -1446,17 +1456,18 @@ impl MailWindow {
                 let compose_family = SharedString::from(self.prefs.fonts.effective_compose_family().to_owned());
                 let compose_size = f32::from(self.prefs.fonts.clamped_compose_size());
                 let compose_line_height = (compose_size * 1.55).round();
-                div()
+                v_flex()
                     .relative()
-                    .when(inline, |d| d.flex_none().h(editor_height))
-                    .when(!inline, |d| d.flex_none().h(editor_height))
+                    .when(inline, |d| d.flex_none().h(inline_editor_height))
+                    .when(!inline, |d| d.flex_1().min_h(px(200.)))
                     .px(px(10.))
                     .py(px(6.))
                     .child(
                         Editor::new(&c.body)
                             .appearance(false)
                             .bordered(false)
-                            .h_full()
+                            .flex_1()
+                            .min_h_0()
                             .font_family(compose_family)
                             .text_size(px(compose_size))
                             .line_height(px(compose_line_height))
@@ -1483,6 +1494,7 @@ impl MailWindow {
                 .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
         };
         h_flex()
+            .flex_none()
             .items_center()
             .gap(px(2.))
             .px(px(10.))
@@ -1562,6 +1574,7 @@ impl MailWindow {
         });
         Some(
             v_flex()
+                .flex_none()
                 .px(px(16.))
                 .py(px(8.))
                 .gap(px(8.))
