@@ -356,12 +356,17 @@ impl MailWindow {
             cx.notify();
             return;
         }
-        prompt.busy = true;
-        prompt.error = None;
         let (parent, renaming) = match &prompt.mode {
             FolderPromptMode::New { parent } => (parent.clone(), None),
             FolderPromptMode::Rename { label } => (None, Some(label.clone())),
+            FolderPromptMode::NewLabelAndMove { .. } => {
+                prompt.error = Some("Connect to Gmail before creating a label.".into());
+                cx.notify();
+                return;
+            }
         };
+        prompt.busy = true;
+        prompt.error = None;
         let location = prompt.location.clone().unwrap_or_else(offline_disk::default_location);
         let asked = prompt.input.entity_id();
         let (store, offline) = (self.store.clone(), self.offline.id.clone());
