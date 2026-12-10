@@ -236,7 +236,11 @@ impl MailWindow {
             let native_scroll = if reading || key.starts_with("outbox-") {
                 Some(self.reader_scroll.clone())
             } else if key.starts_with("preview-") {
-                self.composer.as_ref().map(|c| c.preview_scroll.clone())
+                if self.composer_is_inline() {
+                    self.composer.as_ref().map(|c| c.preview_scroll.clone())
+                } else {
+                    self.composer.as_ref().map(|c| c.scroll.clone())
+                }
             } else if key.starts_with("quote-") {
                 if self.composer_is_inline() {
                     Some(self.reader_scroll.clone())
