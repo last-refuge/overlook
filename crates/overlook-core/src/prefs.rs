@@ -31,6 +31,15 @@ pub enum MarkAsRead {
     Never,
 }
 
+/// Paper behind message bodies. Light themes always use light paper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum MessageBody {
+    #[default]
+    MatchTheme,
+    LightPaper,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum RemoteImages {
@@ -264,8 +273,7 @@ pub struct Prefs {
     // Mail
     pub show_avatars: bool,
     pub show_previews: bool,
-    /// Use dark message bodies when the app's active theme is dark.
-    pub dark_message_body: bool,
+    pub message_body: MessageBody,
     pub prefer_plain_text: bool,
     pub mark_as_read: MarkAsRead,
     pub mark_as_read_delay_secs: u32,
@@ -313,7 +321,7 @@ impl Default for Prefs {
             keep_running: false,
             show_avatars: true,
             show_previews: true,
-            dark_message_body: false,
+            message_body: MessageBody::MatchTheme,
             prefer_plain_text: false,
             mark_as_read: MarkAsRead::WhenSelected,
             mark_as_read_delay_secs: 3,
@@ -505,10 +513,12 @@ mod tests {
     }
 
     #[test]
-    fn message_bodies_default_to_light_paper_and_keep_existing_dark_opt_in() {
-        assert!(!Prefs::default().dark_message_body);
-        assert!(!serde_json::from_str::<Prefs>(r#"{"dark_message_body":false}"#).unwrap().dark_message_body);
-        assert!(serde_json::from_str::<Prefs>(r#"{"dark_message_body":true}"#).unwrap().dark_message_body);
+    fn message_bodies_match_the_theme_unless_light_paper_is_chosen() {
+        assert_eq!(Prefs::default().message_body, MessageBody::MatchTheme);
+        let stale: Prefs = serde_json::from_str(r#"{"dark_message_body":false,"light_message_body":true}"#).unwrap();
+        assert_eq!(stale.message_body, MessageBody::MatchTheme);
+        let light: Prefs = serde_json::from_str(r#"{"message_body":"light-paper"}"#).unwrap();
+        assert_eq!(light.message_body, MessageBody::LightPaper);
     }
 
     #[test]
@@ -518,17 +528,17 @@ mod tests {
         assert_eq!(p.sync_interval_secs, 30);
         assert_eq!(p.new_mail_notifications, NewMailNotifications::FocusedOnly);
         assert_eq!(p.time_zone, None);
-        assert!(!p.dark_message_body);
+        assert_eq!(p.message_body, MessageBody::MatchTheme);
         assert!(!p.prefer_plain_text);
         let custom = Prefs {
             time_zone: Some(crate::tz::ZoneDefinition::Named("America/Toronto".into())),
-            dark_message_body: true,
+            message_body: MessageBody::LightPaper,
             prefer_plain_text: true,
             ..p
         };
         let restored: Prefs = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
         assert_eq!(restored.time_zone, custom.time_zone);
-        assert!(restored.dark_message_body);
+        assert_eq!(restored.message_body, MessageBody::LightPaper);
         assert!(restored.prefer_plain_text);
     }
 
