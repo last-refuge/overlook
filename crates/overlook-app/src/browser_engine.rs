@@ -3603,7 +3603,7 @@ mod tests {
         let appearance = crate::theme::Palette::dark().email_body_appearance(overlook_core::MessageBody::MatchTheme);
         let document = appearance.prepare_document(
             r#"<p>Merged <a id="pr" href="https://example.test/pull/1">#189</a> into main.</p>
-            <p id="footer" style="font-size:small;color:#666">&mdash;<br>Reply to this email directly, <a id="view" href="https://example.test/view">view it on the site</a>.</p>"#,
+            <p style="font-size:small;color:#666">&mdash;<br><span id="muted">Reply to this email directly,</span> <a id="view" href="https://example.test/view">view it on the site</a>.</p>"#,
             &fonts,
         );
         actor.load(&document.html, appearance.dark_paper()).unwrap();
@@ -3612,7 +3612,7 @@ mod tests {
         let pixels = image::load_from_memory(&png).unwrap().into_rgb8();
         let paper = appearance.paper.to_be_bytes();
         assert_eq!(pixels.get_pixel(700, 5).0, [paper[1], paper[2], paper[3]]);
-        for id in ["pr", "footer", "view"] {
+        for id in ["pr", "muted", "view"] {
             let rect: Vec<u32> = serde_json::from_value(
                 actor.cdp.eval(format!("(r => [r.left, r.top, r.right, r.bottom].map(Math.round))(document.getElementById('{id}').getBoundingClientRect())")).unwrap(),
             )
