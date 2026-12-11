@@ -766,6 +766,31 @@ impl MailWindow {
         }
     }
 
+    pub(super) fn discard_selected_draft(&mut self, id: DraftId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer.as_ref().is_some_and(|composer| composer.draft.id == id) {
+            self.discard_composer(window, cx);
+            return;
+        }
+        if self.store.draft_is_open(&id) {
+            crate::ui::toast(window, cx, crate::notify::Level::Info, "Close the draft’s editor before discarding it.");
+            return;
+        }
+        let _editing = self.store.edit_draft(&id);
+        let Ok(Some(draft)) = self.store.draft(&id) else { return };
+        if draft.account_id != self.account.id || draft.state != DraftState::Editing {
+            return;
+        }
+        if let Err(error) = self.store.delete_draft(&draft.account_id, &id) {
+            crate::ui::toast(window, cx, crate::notify::Level::Error, format!("Couldn’t delete this draft: {error}"));
+            return;
+        }
+        self.forget_staged_files(&id);
+        self.reload_drafts(cx);
+        self.schedule_draft_sync_for(draft.account_id, window, cx);
+        crate::ui::toast(window, cx, crate::notify::Level::Info, "Draft discarded.");
+        cx.notify();
+    }
+
     pub(super) fn discard_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.composer.as_ref() else { return };
         if c.attaching || c.pending_saves > 0 { return; }

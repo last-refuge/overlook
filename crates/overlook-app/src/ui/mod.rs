@@ -829,6 +829,7 @@ pub struct MailWindow {
     /// The rows picked with Ctrl/Shift-click, Shift-arrows or Ctrl-A, `selected` among
     /// them. Empty for a plain single selection. Bulk actions act on these rows.
     marked: BTreeSet<ConversationRef>,
+    draft_selected: Option<DraftId>,
     outbox_selected: Option<DraftId>,
     outbox_preview: Option<reader::OutboxPreview>,
     outbox_preview_gen: u64,
@@ -1263,6 +1264,7 @@ impl MailWindow {
             bodies_loading: HashSet::new(),
             selected: None,
             marked: BTreeSet::new(),
+            draft_selected: None,
             outbox_selected: None,
             outbox_preview: None,
             outbox_preview_gen: 0,
@@ -2909,6 +2911,9 @@ impl MailWindow {
     fn reload_drafts(&mut self, cx: &mut Context<Self>) {
         let acct = self.account.id.clone();
         self.drafts = self.store.drafts(&acct, false).unwrap_or_default();
+        if self.draft_selected.as_ref().is_some_and(|id| !self.drafts.iter().any(|draft| &draft.id == id)) {
+            self.draft_selected = None;
+        }
         self.outbox = self.store.drafts(&acct, true).unwrap_or_default();
         self.list_data_generation += 1;
         if let Some(sel) = &self.outbox_selected {
@@ -3682,6 +3687,7 @@ impl MailWindow {
     fn select_view(&mut self, view: MailboxView, window: &mut Window, cx: &mut Context<Self>) {
         if self.view != view || self.all_inboxes || self.has_active_search() {
             self.unread_selection = None;
+            self.draft_selected = None;
         }
         self.all_inboxes = false;
         if !self.search_query.is_empty() {
@@ -4059,7 +4065,26 @@ impl MailWindow {
         }));
     }
 
+    fn showing_draft_rows(&self) -> bool {
+        matches!(self.view, MailboxView::Kind(LabelKind::Drafts)) && !self.has_active_search()
+    }
+
     fn move_selection(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_draft_rows() {
+            if self.drafts.is_empty() {
+                return;
+            }
+            let current = self.draft_selected.as_ref().and_then(|id| {
+                self.drafts.iter().position(|draft| &draft.id == id)
+            });
+            let next = current.map_or(0, |index| {
+                index.saturating_add_signed(delta as isize).min(self.drafts.len() - 1)
+            });
+            self.draft_selected = Some(self.drafts[next].id.clone());
+            self.list_state.scroll_to_reveal_item(next);
+            cx.notify();
+            return;
+        }
         if self.conversations.is_empty() {
             return;
         }
@@ -4967,6 +4992,9 @@ impl MailWindow {
 
     pub(crate) fn open_draft(&mut self, id: DraftId, window: &mut Window, cx: &mut Context<Self>) {
         if self.activate_detached_draft(&id, cx) { return; }
+        if self.composer.as_ref().is_some_and(|c| c.attaching || c.pending_saves > 0) {
+            return;
+        }
         // Protect the stored row before reading it, through the handoff to the
         // permanent composer guard. Otherwise a concurrent discard can reopen it.
         let _opening = self.store.edit_draft(&id);
@@ -5561,6 +5589,12 @@ impl MailWindow {
         }
     }
     fn on_trash(&mut self, _: &TrashSelected, window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_draft_rows() {
+            if let Some(id) = self.draft_selected.clone() {
+                self.discard_selected_draft(id, window, cx);
+            }
+            return;
+        }
         if self.offline_active() {
             // No Trash on this computer: deleting is for good, after asking.
             return self.on_delete_forever(&DeleteForeverSelected, window, cx);
@@ -5704,6 +5738,17 @@ impl MailWindow {
         .detach();
     }
     fn on_open_selected(&mut self, _: &OpenSelected, window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_draft_rows() {
+            let id = self.draft_selected.clone().or_else(|| self.drafts.first().map(|draft| draft.id.clone()));
+            if let Some(id) = id {
+                self.draft_selected = Some(id.clone());
+                cx.notify();
+                if !self.composer.as_ref().is_some_and(|composer| composer.draft.id == id) {
+                    self.open_draft(id, window, cx);
+                }
+            }
+            return;
+        }
         if let Some(latest) = self.thread.iter().max_by_key(|m| m.date) {
             let id = latest.id.clone();
             self.expanded.insert(id);
