@@ -16,6 +16,11 @@ use overlook_core::sanitize::text_to_html;
 use overlook_core::time::format_full;
 use overlook_core::*;
 
+mod wide_mail;
+pub(crate) use wide_mail::{sideways_step, ARROW_STEP};
+
+const MESSAGE_KEY: &str = "message-";
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PreparedDocKey {
     pub content_rev: u64,
@@ -107,13 +112,13 @@ impl MailWindow {
         let reading = self.outbox_selected.is_none() && (self.composer.is_none() || self.composer_is_inline());
         // Also releases other windows' reading browsers when another window enables plain text.
         if let Some(summary) = self.active_summary().filter(|_| reading && !self.reading_plain_text()) {
-            active.insert(format!("message-{}", summary.latest_message_id));
+            active.insert(format!("{MESSAGE_KEY}{}", summary.latest_message_id));
             if let Some(source) = self.composer.as_ref().and_then(|c| c.draft.in_reply_to.as_ref()).filter(|id| self.expanded.contains(id)) {
-                active.insert(format!("message-{source}"));
+                active.insert(format!("{MESSAGE_KEY}{source}"));
             }
             for message in self.thread.iter().rev().filter(|m| self.expanded.contains(&m.id)) {
                 if active.len() >= 4 - reserved { break; }
-                active.insert(format!("message-{}", message.id));
+                active.insert(format!("{MESSAGE_KEY}{}", message.id));
             }
         }
         *self.live_browser_messages.borrow_mut() = active.clone();
@@ -140,7 +145,7 @@ impl MailWindow {
         allow_remote: bool,
         cx: &mut Context<Self>,
     ) -> (AnyElement, usize) {
-        let reading = key.starts_with("message-");
+        let reading = key.starts_with(MESSAGE_KEY);
         let appearance = cx.palette().email_body_appearance(if reading { self.prefs.message_body } else { MessageBody::LightPaper });
         if reading && !self.live_browser_messages.borrow().contains(&key) {
             return (self.message_text_fallback(original, &key, appearance, cx), 0);
@@ -231,7 +236,11 @@ impl MailWindow {
             let native_scroll = if reading || key.starts_with("outbox-") {
                 Some(self.reader_scroll.clone())
             } else if key.starts_with("preview-") {
-                self.composer.as_ref().map(|c| c.preview_scroll.clone())
+                if self.composer_is_inline() {
+                    self.composer.as_ref().map(|c| c.preview_scroll.clone())
+                } else {
+                    self.composer.as_ref().map(|c| c.scroll.clone())
+                }
             } else if key.starts_with("quote-") {
                 if self.composer_is_inline() {
                     Some(self.reader_scroll.clone())
@@ -253,6 +262,9 @@ impl MailWindow {
                 if let Some(scroll) = native_scroll { body.attach_native_scroll(scroll); }
                 body
             });
+            if reading {
+                cx.subscribe(&view, |_, _, _: &crate::browser_body::FitChanged, cx| cx.notify()).detach();
+            }
             cache.insert(key, (doc_key, count, view.clone()));
             return (email_paper(view, appearance, cx).into_any_element(), count);
         }
@@ -773,6 +785,13 @@ impl MailWindow {
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         let stroke = &event.keystroke;
                         if stroke.modifiers.control || stroke.modifiers.platform || stroke.modifiers.alt || stroke.modifiers.shift { return; }
+                        if let Some(step) = sideways_step(&stroke.key) {
+                            if this.scroll_bodies_sideways(step, cx) {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }
+                            return;
+                        }
                         let old = this.reader_scroll.offset();
                         let page = this.reader_scroll.bounds().size.height * 0.9;
                         let next = match stroke.key.as_str() {
@@ -780,8 +799,8 @@ impl MailWindow {
                             "pagedown" => old.y - page,
                             "home" => px(0.),
                             "end" => -this.reader_scroll.max_offset().y,
-                            "up" => old.y + px(40.),
-                            "down" => old.y - px(40.),
+                            "up" => old.y + ARROW_STEP,
+                            "down" => old.y - ARROW_STEP,
                             _ => return,
                         };
                         this.cancel_composer_reveal();
@@ -886,7 +905,8 @@ impl MailWindow {
     fn render_message_expanded(&self, m: &Message, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *cx.palette();
         let plain_text = self.reading_plain_text();
-        let rich_body = self.live_browser_messages.borrow().contains(&format!("message-{}", m.id));
+        let body_key = format!("{MESSAGE_KEY}{}", m.id);
+        let rich_body = self.live_browser_messages.borrow().contains(&body_key);
         let attachments: Vec<&Attachment> = m.attachments.iter().filter(|a| !rich_body || !embedded_in_body(a, &m.body)).collect();
         let who = if m.is_outgoing { Address::named("You", &self.account_email(&m.account_id)) } else { m.from.clone() };
         let owner = self.owner();
@@ -896,7 +916,7 @@ impl MailWindow {
         } else {
             let content_rev = self.thread_revision.wrapping_mul(31) ^ self.thread_history_revision;
             self.browser_message_body(
-                format!("message-{}", m.id),
+                body_key.clone(),
                 content_rev,
                 || self.thread_history.get(&m.id).cloned().unwrap_or_else(|| Self::message_source(m)),
                 Some(m),
@@ -904,6 +924,11 @@ impl MailWindow {
                 cx,
             )
         };
+        let shrunk = self
+            .browser_bodies
+            .borrow()
+            .get(&body_key)
+            .and_then(|(_, _, body)| body.read(cx).fit());
         let sender_email = if m.is_outgoing { self.account_email(&m.account_id) } else { m.from.email.clone() };
         let mid = m.id.clone();
         let is_latest = self.active_summary().is_some_and(|s| s.latest_message_id == m.id);
@@ -973,6 +998,7 @@ impl MailWindow {
                             h_flex()
                                 .items_center()
                                 .gap(px(4.))
+                                .children(shrunk.map(|shrunk| wide_mail::shrunk_badge(&m.id, shrunk, p.muted)))
                                 .child(div().text_size(crate::ui::ui_px(12.)).text_color(p.muted).child(format!("{} · {}", overlook_core::tz::zoned(m.date).strftime("%b %-d, %Y"), overlook_core::tz::format_clock(m.date))))
                                 .child(
                                     Button::new(SharedString::from(format!("hdr-toggle-{}", m.id)))
@@ -1911,6 +1937,38 @@ fn format_sent_receipt_row(entry: &ConfirmedReadReceipt, zone: &overlook_core::t
     format!("{detail} Received {when}.")
 }
 
+fn safe_inline_image_mime(mime_type: &str) -> Option<&'static str> {
+    let base = mime_type.split(';').next().unwrap_or("").trim();
+    if base.eq_ignore_ascii_case("image/png") {
+        Some("image/png")
+    } else if base.eq_ignore_ascii_case("image/jpeg") {
+        Some("image/jpeg")
+    } else if base.eq_ignore_ascii_case("image/gif") {
+        Some("image/gif")
+    } else if base.eq_ignore_ascii_case("image/webp") {
+        Some("image/webp")
+    } else if base.eq_ignore_ascii_case("image/bmp") {
+        Some("image/bmp")
+    } else if base.eq_ignore_ascii_case("image/avif") {
+        Some("image/avif")
+    } else {
+        None
+    }
+}
+
+fn is_safe_inline_data_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("data:") else {
+        return false;
+    };
+    let Some((mime, payload)) = rest.split_once(";base64,") else {
+        return false;
+    };
+    safe_inline_image_mime(mime).is_some()
+        && payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
 /// Replaces `cid:` image references with already-encoded `data:` URLs.
 fn apply_inline_image_urls(html: String, pairs: &[(String, String)]) -> String {
     if !html.contains("cid:") {
@@ -1918,6 +1976,9 @@ fn apply_inline_image_urls(html: String, pairs: &[(String, String)]) -> String {
     }
     let mut out = html;
     for (cid, url) in pairs {
+        if !is_safe_inline_data_url(url) {
+            continue;
+        }
         let needle = format!("src=\"cid:{cid}\"");
         if !out.contains(&needle) {
             continue;
@@ -1937,6 +1998,7 @@ fn apply_inline_image_urls(html: String, pairs: &[(String, String)]) -> String {
 fn encode_inline_image_file(path: &std::path::Path, mime_type: &str) -> Option<String> {
     use std::io::Read;
     const MAX_INLINE_BYTES: usize = 3 * 1024 * 1024;
+    let mime = safe_inline_image_mime(mime_type)?;
     let file = std::fs::File::open(path).ok()?;
     if file.metadata().ok()?.len() > MAX_INLINE_BYTES as u64 {
         return None;
@@ -1946,7 +2008,6 @@ fn encode_inline_image_file(path: &std::path::Path, mime_type: &str) -> Option<S
     if bytes.len() > MAX_INLINE_BYTES {
         return None;
     }
-    let mime = mime_type.split(';').next().unwrap_or("image/png").trim();
     Some(format!("data:{mime};base64,{}", base64_encode(&bytes)))
 }
 
@@ -2475,5 +2536,63 @@ mod tests {
         let compact_acct = super::MessageHeaderDetails::from_message(&same_rt, &owner, 1, &overlook_core::tz::TimeZone::UTC);
         assert_eq!(compact_acct.reply_to, None);
         assert_eq!(compact_acct.account, None);
+    }
+
+    #[test]
+    fn encode_inline_image_file_allows_only_safe_raster_mimes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pixel.bin");
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        for (input, expected) in [
+            ("image/png", "data:image/png;base64,"),
+            ("IMAGE/JPEG; charset=utf-8", "data:image/jpeg;base64,"),
+            (" image/gif ; name=\"a.gif\"", "data:image/gif;base64,"),
+            ("Image/WebP", "data:image/webp;base64,"),
+            ("image/bmp", "data:image/bmp;base64,"),
+            ("image/avif", "data:image/avif;base64,"),
+        ] {
+            let encoded = super::encode_inline_image_file(&path, input)
+                .unwrap_or_else(|| panic!("expected {input} to be allowed"));
+            assert!(encoded.starts_with(expected), "{input} -> {encoded}");
+        }
+
+        for rejected in [
+            "image/svg+xml",
+            "image/svg+xml; charset=utf-8",
+            "text/html",
+            "application/javascript",
+            "",
+            "   ;charset=utf-8",
+            "image/png\" onload=\"alert(1)",
+            "image/png<script>alert(1)</script>",
+            "image/png\nX-Injected: 1",
+        ] {
+            assert_eq!(
+                super::encode_inline_image_file(&path, rejected),
+                None,
+                "expected {rejected:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_inline_image_urls_replaces_safe_urls_and_skips_unsafe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logo.png");
+        std::fs::write(&path, b"PNGDATA").unwrap();
+        let encoded = super::encode_inline_image_file(&path, "IMAGE/PNG; name=logo.png").unwrap();
+
+        let html = r#"<img src="cid:safe@img"><img src="cid:bad@img">"#.to_owned();
+        let pairs = vec![
+            ("safe@img".to_owned(), encoded.clone()),
+            ("bad@img".to_owned(), "data:image/svg+xml;base64,PHN2Zz4=".to_owned()),
+            ("bad@img".to_owned(), r#"data:image/png;base64,AAA" onerror="alert(1)"#.to_owned()),
+        ];
+        let out = super::apply_inline_image_urls(html, &pairs);
+        assert_eq!(
+            out,
+            format!(r#"<img src="{encoded}"><img src="cid:bad@img">"#)
+        );
     }
 }

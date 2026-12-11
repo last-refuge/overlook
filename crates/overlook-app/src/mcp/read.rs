@@ -358,6 +358,12 @@ impl ReadContext<'_> {
     }
 
     pub fn mail_provider(&self) -> Result<Arc<dyn MailProvider>, Failure> {
+        if !eligible_account(self.store, self.account)? {
+            return Err(Failure::new(
+                ErrorCode::Unsupported,
+                "This account does not have an eligible connection for this tool",
+            ));
+        }
         crate::providers::providers_for(self.account, self.sample, self.store)
             .map(|providers| providers.mail)
             .map_err(|_| {
@@ -509,5 +515,84 @@ mod tests {
         assert!(!eligible_account(&store, &account).unwrap());
         account.provider = ProviderKind::Gmail;
         assert!(!eligible_account(&store, &account).unwrap());
+    }
+
+    #[test]
+    fn mail_provider_enforces_account_eligibility_before_building_provider() {
+        let store = Store::open_in_memory().unwrap();
+        let sample = SampleProvider::new();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let key = [7u8; 32];
+
+        let gmail = Account {
+            id: AccountId::from("gmail:user@gmail.com"),
+            display_name: "Gmail".into(),
+            email: "user@gmail.com".into(),
+            provider: ProviderKind::Gmail,
+            created_at: 1,
+        };
+        store.upsert_account(&gmail).unwrap();
+        let ctx = ReadContext {
+            store: &store,
+            account: &gmail,
+            account_id: "opaque-gmail",
+            sample: &sample,
+            runtime: &runtime,
+            key: &key,
+        };
+        let err = ctx.mail_provider().err().expect("Gmail must be rejected");
+        assert_eq!(err.code, ErrorCode::Unsupported);
+
+        let google_imap = Account {
+            id: AccountId::from("imap:user@googlemail.com"),
+            display_name: "Google IMAP".into(),
+            email: "user@googlemail.com".into(),
+            provider: ProviderKind::Imap,
+            created_at: 1,
+        };
+        store.upsert_account(&google_imap).unwrap();
+        store
+            .set_servers(
+                &google_imap.id,
+                &MailServers {
+                    incoming: ServerEndpoint::new("imap.gmail.com", 993, Security::Tls, &google_imap.email),
+                    outgoing: ServerEndpoint::new("smtp.gmail.com", 465, Security::Tls, &google_imap.email),
+                    pop3: None,
+                    imap: None,
+                    oauth: None,
+                },
+            )
+            .unwrap();
+        let ctx_google_imap = ReadContext {
+            store: &store,
+            account: &google_imap,
+            account_id: "opaque-google-imap",
+            sample: &sample,
+            runtime: &runtime,
+            key: &key,
+        };
+        let err = ctx_google_imap
+            .mail_provider()
+            .err()
+            .expect("Google-hosted IMAP must be rejected");
+        assert_eq!(err.code, ErrorCode::Unsupported);
+
+        let sample_account = Account {
+            id: AccountId::from("sample"),
+            display_name: "Sample".into(),
+            email: "sample@example.com".into(),
+            provider: ProviderKind::Sample,
+            created_at: 1,
+        };
+        store.upsert_account(&sample_account).unwrap();
+        let ctx_sample = ReadContext {
+            store: &store,
+            account: &sample_account,
+            account_id: "opaque-sample",
+            sample: &sample,
+            runtime: &runtime,
+            key: &key,
+        };
+        assert!(ctx_sample.mail_provider().is_ok());
     }
 }

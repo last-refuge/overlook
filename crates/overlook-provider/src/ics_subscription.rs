@@ -8,20 +8,28 @@ use jiff::civil::{Date, DateTime, Weekday};
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Span, ToSpan};
 use overlook_core::{
-    normalize_hex_color, normalize_subscription_url, Address, Attendee, CalendarId,
-    CalendarSubscription, CalendarSubscriptionId, Event, EventId, EventStatus, ResponseStatus,
+    is_disallowed_host, is_disallowed_ip, is_loopback_host, normalize_hex_color,
+    normalize_subscription_url, Address, Attendee, CalendarId, CalendarSubscription,
+    CalendarSubscriptionId, Event, EventId, EventStatus, ResponseStatus,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::net::IpAddr;
 use std::time::Duration;
-use url::{Host, Url};
+use ureq::http::Uri;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{
+    ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+};
+use url::Url;
 
 const MAX_ICS_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_FEED_EVENTS: usize = 20_000;
+const MAX_TOTAL_EXPANDED_EVENTS: usize = 25_000;
 const MAX_RULE_STEPS: usize = 50_000;
+const MAX_TOTAL_RULE_STEPS: usize = 200_000;
 const MAX_OCCURRENCES_PER_EVENT: usize = 2_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,15 +90,19 @@ fn fetch_ics_with_policy(
     https_only: bool,
 ) -> Result<FetchOutcome, SubscriptionFetchError> {
     let initial = parse_initial_url(raw_url, https_only)?;
-    let initial_is_loopback = is_loopback_host(&initial);
-    let agent = ureq::Agent::config_builder()
+    let allow_loopback = !https_only && is_loopback_host(&initial);
+    let config = ureq::Agent::config_builder()
         .https_only(https_only)
         .max_redirects(0)
         .http_status_as_error(false)
         .timeout_global(Some(FETCH_TIMEOUT))
         .proxy(None)
-        .build()
-        .new_agent();
+        .build();
+    let agent = ureq::Agent::with_parts(
+        config,
+        SafeConnector::new(allow_loopback),
+        SafeResolver::new(allow_loopback),
+    );
 
     let mut current = initial;
     let mut visited = HashSet::new();
@@ -131,7 +143,7 @@ fn fetch_ics_with_policy(
                     .to_owned();
                 let mut body = response.into_body();
                 let _ = body.with_config().limit(64 * 1024).read_to_vec();
-                current = resolve_redirect_url(&current, &location, https_only, initial_is_loopback)?;
+                current = resolve_redirect_url(&current, &location, https_only, allow_loopback)?;
             }
             304 => return Ok(FetchOutcome::NotModified),
             200 => {
@@ -197,6 +209,9 @@ fn parse_initial_url(raw: &str, https_only: bool) -> Result<Url, SubscriptionFet
     if !scheme_ok || url.host_str().is_none_or(str::is_empty) {
         return Err(SubscriptionFetchError::InvalidUrl("Enter a valid calendar URL."));
     }
+    if !is_loopback_host(&url) && is_disallowed_host(&url) {
+        return Err(SubscriptionFetchError::InvalidUrl("Enter a public calendar URL."));
+    }
     if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
         return Err(SubscriptionFetchError::InvalidUrl("Enter a valid calendar URL."));
     }
@@ -217,7 +232,9 @@ fn resolve_redirect_url(
     let next = current
         .join(&rewritten)
         .map_err(|_| SubscriptionFetchError::Network)?;
-    let scheme_ok = next.scheme() == "https" || (!https_only && next.scheme() == "http" && allow_loopback && is_loopback_host(&next));
+    let next_is_loopback = is_loopback_host(&next);
+    let scheme_ok = next.scheme() == "https"
+        || (!https_only && next.scheme() == "http" && allow_loopback && next_is_loopback);
     if !scheme_ok
         || next.host_str().is_none_or(str::is_empty)
         || !next.username().is_empty()
@@ -226,7 +243,11 @@ fn resolve_redirect_url(
     {
         return Err(SubscriptionFetchError::Network);
     }
-    if !allow_loopback && is_loopback_or_private_host(&next) {
+    if next_is_loopback {
+        if https_only || !allow_loopback {
+            return Err(SubscriptionFetchError::Network);
+        }
+    } else if is_disallowed_host(&next) {
         return Err(SubscriptionFetchError::Network);
     }
     Ok(next)
@@ -242,55 +263,124 @@ fn rewrite_webcal(raw: &str) -> String {
     }
 }
 
-fn is_loopback_host(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Domain(dom)) => dom.eq_ignore_ascii_case("localhost"),
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
+fn uri_is_loopback(uri: &Uri) -> bool {
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn uri_host_is_disallowed(uri: &Uri) -> bool {
+    let Some(host) = uri.host() else {
+        return true;
+    };
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    let lower = trimmed.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower == "local"
+        || lower.ends_with(".local")
+        || lower == "internal"
+        || lower.ends_with(".internal")
+    {
+        return true;
+    }
+    lower.parse::<IpAddr>().is_ok_and(|ip| is_disallowed_ip(&ip))
+}
+
+fn is_allowed_resolved_ip(ip: &IpAddr, uri: &Uri, allow_loopback: bool) -> bool {
+    if allow_loopback && ip.is_loopback() && uri_is_loopback(uri) {
+        return true;
+    }
+    !is_disallowed_ip(ip)
+}
+
+#[derive(Debug)]
+struct SafeResolver<R = DefaultResolver> {
+    inner: R,
+    allow_loopback: bool,
+}
+
+impl SafeResolver<DefaultResolver> {
+    fn new(allow_loopback: bool) -> Self {
+        Self {
+            inner: DefaultResolver::default(),
+            allow_loopback,
+        }
     }
 }
 
-fn is_loopback_or_private_host(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Domain(dom)) => {
-            let lower = dom.to_ascii_lowercase();
-            if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
-                return true;
-            }
-            lower
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| is_disallowed_ip(&ip))
+impl<R: Resolver> Resolver for SafeResolver<R> {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let loopback_allowed = self.allow_loopback && uri_is_loopback(uri);
+        if !loopback_allowed && uri_host_is_disallowed(uri) {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "disallowed destination host",
+            )));
         }
-        Some(Host::Ipv4(ip)) => is_disallowed_ip(&IpAddr::V4(ip)),
-        Some(Host::Ipv6(ip)) => is_disallowed_ip(&IpAddr::V6(ip)),
-        None => true,
+        let addrs = self.inner.resolve(uri, config, timeout)?;
+        if addrs.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        if addrs
+            .iter()
+            .any(|addr| !is_allowed_resolved_ip(&addr.ip(), uri, self.allow_loopback))
+        {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "disallowed destination IP",
+            )));
+        }
+        Ok(addrs)
     }
 }
 
-fn is_disallowed_ip(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || (a == 100 && (b & 0xC0) == 64)
+#[derive(Debug)]
+struct SafeConnector {
+    inner: DefaultConnector,
+    allow_loopback: bool,
+}
+
+impl SafeConnector {
+    fn new(allow_loopback: bool) -> Self {
+        Self {
+            inner: DefaultConnector::default(),
+            allow_loopback,
         }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_disallowed_ip(&IpAddr::V4(mapped));
-            }
-            let first = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (first & 0xFE00) == 0xFC00
-                || (first & 0xFFC0) == 0xFE80
+    }
+}
+
+impl Connector<()> for SafeConnector {
+    type Out = Box<dyn Transport>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        if details.addrs.is_empty()
+            || details
+                .addrs
+                .iter()
+                .any(|addr| !is_allowed_resolved_ip(&addr.ip(), details.uri, self.allow_loopback))
+        {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "disallowed destination IP",
+            )));
         }
+        self.inner.connect(details, chained)
     }
 }
 
@@ -385,9 +475,13 @@ pub fn parse_and_expand_ics(
     let calendar_id = CalendarId(format!("{}{}", overlook_core::SUBSCRIPTION_CALENDAR_PREFIX, subscription_id));
     let mut events = Vec::new();
     let mut seen_ids = HashSet::new();
+    let mut remaining_rule_steps = MAX_TOTAL_RULE_STEPS;
 
     // Emit expanded masters, skipping any instance superseded by an override (including CANCELLED).
     for (uid, uid_masters) in masters {
+        if events.len() >= MAX_TOTAL_EXPANDED_EVENTS {
+            break;
+        }
         let overrides = overrides_by_uid.get(&uid);
         let overridden_keys: HashSet<OccurrenceKey> = overrides
             .into_iter()
@@ -396,12 +490,30 @@ pub fn parse_and_expand_ics(
             .collect();
 
         for master in uid_masters {
+            if events.len() >= MAX_TOTAL_EXPANDED_EVENTS {
+                break;
+            }
             if master.cancelled {
                 continue;
             }
             let has_recurrence = !master.rrules.is_empty() || !master.rdates.is_empty();
-            let occurrences = expand_master(&master, window_from, window_to, display_zone);
+            let remaining_event_budget = MAX_TOTAL_EXPANDED_EVENTS.saturating_sub(events.len());
+            let max_for_master = remaining_event_budget
+                .saturating_add(master.exdates.len())
+                .saturating_add(overridden_keys.len())
+                .min(MAX_OCCURRENCES_PER_EVENT);
+            let occurrences = expand_master(
+                &master,
+                window_from,
+                window_to,
+                display_zone,
+                max_for_master,
+                &mut remaining_rule_steps,
+            );
             for occ in occurrences {
+                if events.len() >= MAX_TOTAL_EXPANDED_EVENTS {
+                    break;
+                }
                 if master.exdates.contains(&occ.key) || overridden_keys.contains(&occ.key) {
                     continue;
                 }
@@ -449,7 +561,13 @@ pub fn parse_and_expand_ics(
 
     // Emit non-cancelled RECURRENCE-ID overrides overlapping the window.
     for (uid, overrides) in overrides_by_uid {
+        if events.len() >= MAX_TOTAL_EXPANDED_EVENTS {
+            break;
+        }
         for ov in overrides {
+            if events.len() >= MAX_TOTAL_EXPANDED_EVENTS {
+                break;
+            }
             if ov.cancelled {
                 continue;
             }
@@ -1331,7 +1449,13 @@ fn expand_master(
     window_from: i64,
     window_to: i64,
     display_zone: &TimeZone,
+    max_occurrences: usize,
+    remaining_steps: &mut usize,
 ) -> Vec<ExpandedOccurrence> {
+    let cap = MAX_OCCURRENCES_PER_EVENT.min(max_occurrences);
+    if cap == 0 {
+        return Vec::new();
+    }
     if master.rrules.is_empty() && master.rdates.is_empty() {
         return vec![ExpandedOccurrence {
             key: master.start_key,
@@ -1355,22 +1479,33 @@ fn expand_master(
         });
     } else {
         for rule in &master.rrules {
-            for occ in expand_single_rrule(master, rule, window_from, window_to, display_zone) {
+            if *remaining_steps == 0 || out.len() >= cap {
+                break;
+            }
+            for occ in expand_single_rrule(
+                master,
+                rule,
+                window_from,
+                window_to,
+                display_zone,
+                cap,
+                remaining_steps,
+            ) {
                 if seen_keys.insert(occ.key) {
                     out.push(occ);
-                    if out.len() >= MAX_OCCURRENCES_PER_EVENT {
+                    if out.len() >= cap {
                         break;
                     }
                 }
             }
-            if out.len() >= MAX_OCCURRENCES_PER_EVENT {
+            if out.len() >= cap {
                 break;
             }
         }
     }
 
     for rdate in &master.rdates {
-        if out.len() >= MAX_OCCURRENCES_PER_EVENT {
+        if out.len() >= cap {
             break;
         }
         let occ = if rdate.all_day && master.all_day {
@@ -1402,11 +1537,13 @@ fn expand_single_rrule(
     window_from: i64,
     window_to: i64,
     display_zone: &TimeZone,
+    max_occurrences: usize,
+    remaining_steps: &mut usize,
 ) -> Vec<ExpandedOccurrence> {
     let start_date = master.start_civil.date();
     let mut out = Vec::new();
 
-    if rule.count == Some(0) {
+    if rule.count == Some(0) || max_occurrences == 0 || *remaining_steps == 0 {
         return out;
     }
 
@@ -1424,7 +1561,7 @@ fn expand_single_rrule(
     let window_max_date = jiff::Timestamp::from_millisecond(window_to)
         .ok()
         .map(|ts| ts.to_zoned(master.start_zone.clone()).date())
-        .and_then(|d| d.checked_add(2.days()).ok());
+        .map(|d| d.checked_add(2.days()).unwrap_or(Date::MAX));
 
     let mut period_index: i64 = 0;
     if rule.count.is_none() && window_min_date > start_date {
@@ -1432,8 +1569,22 @@ fn expand_single_rrule(
     }
 
     let mut total_for_count = 0usize;
+    let step_cost = if rule.freq == Freq::Yearly
+        && rule.by_month.is_empty()
+        && !rule.by_day.is_empty()
+        && rule.by_month_day.is_empty()
+    {
+        10
+    } else {
+        1
+    };
 
     for _step in 0..MAX_RULE_STEPS {
+        if *remaining_steps == 0 {
+            break;
+        }
+        *remaining_steps = remaining_steps.saturating_sub(step_cost);
+
         if let Some(max_date) = window_max_date {
             if period_start_upper_check(rule, start_date, period_index, max_date) {
                 break;
@@ -1469,7 +1620,7 @@ fn expand_single_rrule(
             }
             if overlaps(occ.start_ms, occ.end_ms, window_from, window_to) {
                 out.push(occ);
-                if out.len() >= MAX_OCCURRENCES_PER_EVENT {
+                if out.len() >= max_occurrences {
                     return out;
                 }
             }
@@ -1505,20 +1656,23 @@ fn fast_forward_period(rule: &RRule, start_date: Date, target: Date) -> i64 {
 fn period_start_upper_check(rule: &RRule, start_date: Date, period: i64, max_date: Date) -> bool {
     let step = period.saturating_mul(i64::from(rule.interval.max(1)));
     match rule.freq {
-        Freq::Daily => start_date.checked_add(step.days()).is_ok_and(|d| d > max_date),
+        Freq::Daily => start_date
+            .checked_add(step.days())
+            .map_or(true, |d| d > max_date),
         Freq::Weekly => {
             let week0_start = week_start_date(start_date, rule.wkst);
-            week0_start
-                .checked_add((step * 7).days())
-                .is_ok_and(|d| d > max_date)
+            step.checked_mul(7)
+                .and_then(|days| week0_start.checked_add(days.days()).ok())
+                .map_or(true, |d| d > max_date)
         }
         Freq::Monthly => add_months(start_date.year(), start_date.month(), step)
             .and_then(|(y, m)| Date::new(y, m, 1).ok())
-            .is_some_and(|d| d > max_date),
-        Freq::Yearly => i16::try_from(i64::from(start_date.year()) + step)
-            .ok()
+            .map_or(true, |d| d > max_date),
+        Freq::Yearly => i64::from(start_date.year())
+            .checked_add(step)
+            .and_then(|y| i16::try_from(y).ok())
             .and_then(|y| Date::new(y, 1, 1).ok())
-            .is_some_and(|d| d > max_date),
+            .map_or(true, |d| d > max_date),
     }
 }
 
@@ -1528,7 +1682,7 @@ fn week_start_date(date: Date, wkst: Weekday) -> Date {
 }
 
 fn add_months(year: i16, month: i8, offset_months: i64) -> Option<(i16, i8)> {
-    let total = i64::from(year) * 12 + i64::from(month - 1) + offset_months;
+    let total = (i64::from(year) * 12 + i64::from(month - 1)).checked_add(offset_months)?;
     let y = i16::try_from(total.div_euclid(12)).ok()?;
     let m = (total.rem_euclid(12) + 1) as i8;
     Some((y, m))
@@ -1573,7 +1727,10 @@ fn period_candidate_dates(rule: &RRule, start_date: Date, period: i64) -> Vec<Da
         }
         Freq::Weekly => {
             let week0 = week_start_date(start_date, rule.wkst);
-            let Ok(ws) = week0.checked_add((step * 7).days()) else {
+            let Some(days) = step.checked_mul(7) else {
+                return Vec::new();
+            };
+            let Ok(ws) = week0.checked_add(days.days()) else {
                 return Vec::new();
             };
             let target_weekdays: Vec<Weekday> = if rule.by_day.is_empty() {
@@ -1604,7 +1761,10 @@ fn period_candidate_dates(rule: &RRule, start_date: Date, period: i64) -> Vec<Da
             monthly_candidates(y, m, start_date.day(), rule)
         }
         Freq::Yearly => {
-            let Ok(y) = i16::try_from(i64::from(start_date.year()) + step) else {
+            let Some(y) = i64::from(start_date.year())
+                .checked_add(step)
+                .and_then(|y| i16::try_from(y).ok())
+            else {
                 return Vec::new();
             };
             let months: Vec<i8> = if !rule.by_month.is_empty() {
@@ -2097,5 +2257,227 @@ END:VCALENDAR\r\n";
             Err(SubscriptionFetchError::TooLarge)
         );
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn blocks_ssrf_redirects_from_loopback_and_disallowed_initial_urls() {
+        for bad in [
+            "https://localhost/feed.ics",
+            "https://localhost./feed.ics",
+            "https://127.0.0.1/feed.ics",
+            "https://0.0.0.1/feed.ics",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/feed.ics",
+            "https://[::1]/feed.ics",
+            "https://[64:ff9b::127.0.0.1]/feed.ics",
+        ] {
+            assert!(
+                matches!(fetch_ics(bad, None, None), Err(SubscriptionFetchError::InvalidUrl(_))),
+                "production fetch_ics must reject {bad}"
+            );
+        }
+
+        for bad_test in [
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/feed.ics",
+            "https://0.0.0.1/feed.ics",
+            "https://localhost./feed.ics",
+            "https://[64:ff9b::169.254.169.254]/feed.ics",
+        ] {
+            assert!(
+                matches!(
+                    fetch_ics_with_policy(bad_test, None, None, false),
+                    Err(SubscriptionFetchError::InvalidUrl(_))
+                ),
+                "test policy must still reject non-loopback disallowed URL {bad_test}"
+            );
+        }
+
+        // Loopback test server redirecting to metadata/private/trailing-dot-localhost must fail before connecting.
+        for target in [
+            "https://169.254.169.254/latest/meta-data/",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/feed.ics",
+            "https://0.0.0.1/feed.ics",
+            "https://localhost./feed.ics",
+            "http://localhost./feed.ics",
+            "https://[64:ff9b::127.0.0.1]/feed.ics",
+        ] {
+            let redirect = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let (url, handle) = serve_once(vec![redirect]);
+            assert_eq!(
+                fetch_ics_with_policy(&url, None, None, false),
+                Err(SubscriptionFetchError::Network),
+                "redirect to {target} must be blocked"
+            );
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn custom_resolver_and_connector_block_dns_rebinding() {
+        use std::net::SocketAddr;
+
+        #[derive(Debug)]
+        struct StubResolver(Vec<SocketAddr>);
+        impl Resolver for StubResolver {
+            fn resolve(
+                &self,
+                _uri: &Uri,
+                _config: &ureq::config::Config,
+                _timeout: NextTimeout,
+            ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+                let mut addrs = self.empty();
+                for addr in &self.0 {
+                    addrs.push(*addr);
+                }
+                Ok(addrs)
+            }
+        }
+
+        let cfg = ureq::Agent::config_builder().build();
+        let timeout = NextTimeout {
+            after: ureq::unversioned::transport::time::Duration::NotHappening,
+            reason: ureq::Timeout::Global,
+        };
+
+        let rebind_uri: Uri = "https://rebind.example.com/cal.ics".parse().unwrap();
+        for bad_ip in [
+            "127.0.0.1:443",
+            "169.254.169.254:443",
+            "10.0.0.1:443",
+            "0.0.0.1:443",
+            "[::1]:443",
+            "[64:ff9b::169.254.169.254]:443",
+        ] {
+            let resolver = SafeResolver {
+                inner: StubResolver(vec![bad_ip.parse().unwrap()]),
+                allow_loopback: false,
+            };
+            assert!(
+                resolver.resolve(&rebind_uri, &cfg, timeout).is_err(),
+                "resolver must reject {bad_ip}"
+            );
+            // Even when allow_loopback is true, non-loopback domain resolving to loopback/private must be rejected.
+            let loopback_resolver = SafeResolver {
+                inner: StubResolver(vec![bad_ip.parse().unwrap()]),
+                allow_loopback: true,
+            };
+            assert!(
+                loopback_resolver.resolve(&rebind_uri, &cfg, timeout).is_err(),
+                "resolver must reject non-loopback host resolving to {bad_ip}"
+            );
+        }
+
+        // Mixed public + private DNS answer must also be rejected.
+        let mixed = SafeResolver {
+            inner: StubResolver(vec![
+                "93.184.216.34:443".parse().unwrap(),
+                "10.0.0.1:443".parse().unwrap(),
+            ]),
+            allow_loopback: false,
+        };
+        assert!(mixed.resolve(&rebind_uri, &cfg, timeout).is_err());
+
+        // Public IP passes.
+        let public = SafeResolver {
+            inner: StubResolver(vec!["93.184.216.34:443".parse().unwrap()]),
+            allow_loopback: false,
+        };
+        assert!(public.resolve(&rebind_uri, &cfg, timeout).is_ok());
+
+        // Loopback URI with allow_loopback=true passes for 127.0.0.1, fails for allow_loopback=false.
+        let loopback_uri: Uri = "http://127.0.0.1:8080/cal.ics".parse().unwrap();
+        let allow_lb = SafeResolver {
+            inner: StubResolver(vec!["127.0.0.1:8080".parse().unwrap()]),
+            allow_loopback: true,
+        };
+        assert!(allow_lb.resolve(&loopback_uri, &cfg, timeout).is_ok());
+        let deny_lb = SafeResolver {
+            inner: StubResolver(vec!["127.0.0.1:8080".parse().unwrap()]),
+            allow_loopback: false,
+        };
+        assert!(deny_lb.resolve(&loopback_uri, &cfg, timeout).is_err());
+    }
+
+    #[test]
+    fn year_9999_overflow_stops_immediately_and_global_dos_caps_bound_expansion() {
+        // Year-9999 overflow in daily, weekly, monthly, and yearly RRULEs.
+        for freq in ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"] {
+            let rule = RRule {
+                freq: match freq {
+                    "DAILY" => Freq::Daily,
+                    "WEEKLY" => Freq::Weekly,
+                    "MONTHLY" => Freq::Monthly,
+                    _ => Freq::Yearly,
+                },
+                interval: 100,
+                count: None,
+                until: None,
+                by_day: Vec::new(),
+                by_month: Vec::new(),
+                by_month_day: Vec::new(),
+                by_set_pos: Vec::new(),
+                wkst: Weekday::Monday,
+            };
+            let start = Date::new(9999, 12, 30).unwrap();
+            let max_date = Date::new(9999, 12, 31).unwrap();
+            assert!(
+                period_start_upper_check(&rule, start, 1, max_date),
+                "{freq} overflow past 9999 must return true to stop"
+            );
+        }
+
+        // Full parse_and_expand_ics on DTSTART near 9999-12-30 with INTERVAL=5 overflows year 9999
+        // on step 1 and finishes fast with 1 occurrence.
+        let ics_9999 = "\
+BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VEVENT\r\n\
+UID:y9999\r\n\
+SUMMARY:End of Time\r\n\
+DTSTART:99991230T000000Z\r\n\
+DURATION:PT1H\r\n\
+RRULE:FREQ=DAILY;INTERVAL=5\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let w_from = Date::new(9999, 12, 29)
+            .unwrap()
+            .at(0, 0, 0, 0)
+            .to_zoned(TimeZone::UTC)
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+        let w_to = jiff::Timestamp::MAX.as_millisecond();
+        let feed_9999 = parse_and_expand_ics(
+            ics_9999,
+            &sub_id(),
+            w_from,
+            w_to,
+            &TimeZone::UTC,
+        )
+        .unwrap();
+        assert_eq!(feed_9999.events.len(), 1);
+
+        // Global expansion cap: 300 daily VEVENTs over a 200-day window = 60,000 raw occurrences,
+        // capped cleanly at MAX_TOTAL_EXPANDED_EVENTS (25,000).
+        let mut ics = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n");
+        for i in 0..300 {
+            ics.push_str(&format!(
+                "BEGIN:VEVENT\r\nUID:dos-{i}\r\nSUMMARY:E{i}\r\nDTSTART:20260101T090000Z\r\nDURATION:PT15M\r\nRRULE:FREQ=DAILY;COUNT=200\r\nEND:VEVENT\r\n"
+            ));
+        }
+        ics.push_str("END:VCALENDAR\r\n");
+        let feed = parse_and_expand_ics(
+            &ics,
+            &sub_id(),
+            ts("2026-01-01T00:00:00Z"),
+            ts("2027-01-01T00:00:00Z"),
+            &TimeZone::UTC,
+        )
+        .unwrap();
+        assert_eq!(feed.events.len(), MAX_TOTAL_EXPANDED_EVENTS);
     }
 }

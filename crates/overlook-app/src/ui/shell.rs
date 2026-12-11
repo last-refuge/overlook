@@ -358,15 +358,26 @@ impl MailWindow {
         let focused_enabled = self.focused_enabled;
         let show_all_inboxes = self.prefs.show_all_inboxes;
         let reminders_enabled = self.prefs.event_reminders;
+        let sidebar_visible = !self.is_sidebar_collapsed();
         let this2 = cx.entity().downgrade();
         button.dropdown_menu(move |menu, _window, _cx| {
+            let s = this2.clone();
             let a = this2.clone();
             let b = this2.clone();
             let c = this2.clone();
             let d = this2.clone();
             let e = this2.clone();
             let r = this2.clone();
-            menu.label("Reading pane")
+            menu.label("Navigation")
+                .item(
+                    PopupMenuItem::new("Navigation sidebar")
+                        .checked(sidebar_visible)
+                        .on_click(move |_, _w, cx| {
+                            let _ = s.update(cx, |this, cx| this.toggle_sidebar(cx));
+                        }),
+                )
+                .separator()
+                .label("Reading pane")
                 .item(
                     PopupMenuItem::new("On the right")
                         .checked(reading_pane == ReadingPane::Right)
