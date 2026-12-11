@@ -1148,7 +1148,11 @@ impl MailWindow {
 
     fn render_draft_row(&self, d: &Draft, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *cx.palette();
-        let selected = self.composer.as_ref().is_some_and(|c| c.draft.id == d.id);
+        let selected = if d.state.is_outbox() {
+            self.composer.as_ref().is_some_and(|c| c.draft.id == d.id)
+        } else {
+            self.draft_selected.as_ref() == Some(&d.id)
+        };
         let recipients = if d.to.is_empty() {
             "No recipients".to_owned()
         } else {
@@ -1256,6 +1260,8 @@ impl MailWindow {
                         this.open_outbox_window(draft_id.clone(), window, cx);
                     }
                 } else {
+                    this.draft_selected = Some(draft_id.clone());
+                    cx.notify();
                     if !this.composer.as_ref().is_some_and(|c| c.draft.id == draft_id) {
                         this.open_draft(draft_id.clone(), window, cx);
                     }
