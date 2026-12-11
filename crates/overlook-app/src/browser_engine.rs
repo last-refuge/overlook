@@ -3517,7 +3517,7 @@ mod tests {
     #[test]
     #[ignore = "runs real sandboxed Chromium"]
     fn chromium_email_paper_defaults_preserve_authored_colors() {
-        let appearance = crate::theme::Palette::light().email_body_appearance(false);
+        let appearance = crate::theme::Palette::light().email_body_appearance(overlook_core::MessageBody::LightPaper);
         let fonts = overlook_core::FontPrefs::default();
         let mut actor = Actor::start(Arc::new(AtomicBool::new(false)), false).unwrap();
         for (source, paper, ink) in [
@@ -3543,8 +3543,8 @@ mod tests {
         let mut other_dark = crate::theme::Palette::dark();
         other_dark.surface = gpui_kit::rgb(0x292238).into();
         for palette in [crate::theme::Palette::light(), crate::theme::Palette::dark(), other_dark] {
-            for follow in [false, true, false] {
-                let appearance = palette.email_body_appearance(follow);
+            for body in [overlook_core::MessageBody::LightPaper, overlook_core::MessageBody::MatchTheme, overlook_core::MessageBody::LightPaper] {
+                let appearance = palette.email_body_appearance(body);
                 let document = appearance.prepare_document(
                     r##"
                     <style>
@@ -3597,8 +3597,43 @@ mod tests {
 
     #[test]
     #[ignore = "runs real sandboxed Chromium"]
+    fn chromium_dark_paper_keeps_notification_text_and_links_readable() {
+        let fonts = overlook_core::FontPrefs::default();
+        let mut actor = Actor::start(Arc::new(AtomicBool::new(false)), false).unwrap();
+        let appearance = crate::theme::Palette::dark().email_body_appearance(overlook_core::MessageBody::MatchTheme);
+        let document = appearance.prepare_document(
+            r#"<p>Merged <a id="pr" href="https://example.test/pull/1">#189</a> into main.</p>
+            <p id="footer" style="font-size:small;color:#666">&mdash;<br>Reply to this email directly, <a id="view" href="https://example.test/view">view it on the site</a>.</p>"#,
+            &fonts,
+        );
+        actor.load(&document.html, appearance.dark_paper()).unwrap();
+        actor.refresh_layout(&|_| {}).unwrap();
+        let (png, _, _) = actor.frame().unwrap();
+        let pixels = image::load_from_memory(&png).unwrap().into_rgb8();
+        let paper = appearance.paper.to_be_bytes();
+        assert_eq!(pixels.get_pixel(700, 5).0, [paper[1], paper[2], paper[3]]);
+        for id in ["pr", "footer", "view"] {
+            let rect: Vec<u32> = serde_json::from_value(
+                actor.cdp.eval(format!("(r => [r.left, r.top, r.right, r.bottom].map(Math.round))(document.getElementById('{id}').getBoundingClientRect())")).unwrap(),
+            )
+            .unwrap();
+            let brightest = (rect[1]..rect[3])
+                .flat_map(|y| (rect[0]..rect[2]).map(move |x| (x, y)))
+                .map(|(x, y)| pixels.get_pixel(x, y).0.iter().map(|&c| u32::from(c)).sum::<u32>() / 3)
+                .max()
+                .unwrap();
+            assert!(brightest > 150, "#{id} is too dim on dark paper: {brightest}, rect {rect:?}");
+            assert!(
+                (rect[1]..rect[3]).all(|y| (rect[0]..rect[2]).all(|x| pixels.get_pixel(x, y).0.iter().any(|&c| c < 200))),
+                "#{id} should not sit on a white block, rect {rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "runs real sandboxed Chromium"]
     fn chromium_email_paper_keeps_sender_hover_and_disclosure_colors() {
-        let appearance = crate::theme::Palette::dark().email_body_appearance(true);
+        let appearance = crate::theme::Palette::dark().email_body_appearance(overlook_core::MessageBody::MatchTheme);
         let document = appearance.prepare_document(
             r##"
                 <style>
@@ -3646,7 +3681,7 @@ mod tests {
     #[test]
     #[ignore = "runs real sandboxed Chromium"]
     fn chromium_email_paper_skips_hover_repaints_without_sender_hover_styles() {
-        let appearance = crate::theme::Palette::dark().email_body_appearance(true);
+        let appearance = crate::theme::Palette::dark().email_body_appearance(overlook_core::MessageBody::MatchTheme);
         let document = appearance.prepare_document(
             "<style>td { width: 80px; height: 40px; background: white; }</style><table><tr><td>One</td><td>Two</td></tr></table>",
             &overlook_core::FontPrefs::default(),

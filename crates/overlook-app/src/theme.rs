@@ -7,7 +7,7 @@
 
 use gpui_kit::component::{Theme, ThemeConfig, ThemeMode};
 use gpui_kit::{App, Global, Hsla, Rgba, WindowAppearance};
-use overlook_core::{AppearancePreference, ResolvedTheme, SystemAppearance};
+use overlook_core::{AppearancePreference, MessageBody, ResolvedTheme, SystemAppearance};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug)]
@@ -259,8 +259,8 @@ impl Palette {
         if self.is_dark() { self.background } else { self.surface }
     }
 
-    pub(crate) fn email_body_appearance(&self, follow_dark_theme: bool) -> EmailBodyAppearance {
-        if follow_dark_theme && self.is_dark() {
+    pub(crate) fn email_body_appearance(&self, body: MessageBody) -> EmailBodyAppearance {
+        if body == MessageBody::MatchTheme && self.is_dark() {
             EmailBodyAppearance { dark: true, paper: color_rgb(self.message_surface()), ink: color_rgb(self.foreground) }
         } else {
             EmailBodyAppearance { dark: false, paper: EMAIL_PAPER, ink: EMAIL_INK }
@@ -697,15 +697,15 @@ mod tests {
     fn message_bodies_follow_the_theme_unless_light_paper_is_chosen() {
         let light = Palette::for_theme(ResolvedTheme::Light);
         let dark = Palette::for_theme(ResolvedTheme::Dark);
-        let on_light = light.email_body_appearance(true);
+        let on_light = light.email_body_appearance(MessageBody::MatchTheme);
         assert_eq!((on_light.dark, on_light.paper, on_light.ink), (false, EMAIL_PAPER, EMAIL_INK));
-        let on_dark = dark.email_body_appearance(true);
+        let on_dark = dark.email_body_appearance(MessageBody::MatchTheme);
         assert!(on_dark.dark);
         assert_eq!(on_dark.paper, color_rgb(dark.message_surface()));
         assert_eq!(on_dark.ink, color_rgb(dark.foreground));
         assert_ne!(on_light, on_dark);
         assert_eq!(on_dark.dark_paper(), Some(on_dark.paper));
-        assert_eq!(dark.email_body_appearance(false), on_light);
+        assert_eq!(dark.email_body_appearance(MessageBody::LightPaper), on_light);
     }
 
     fn luminance(color: Hsla) -> f32 {
@@ -854,10 +854,10 @@ magenta = "#ad8ee6"
             for pref in AppearancePreference::ALL {
                 for system in [SystemAppearance::Light, SystemAppearance::Dark] {
                     let palette = Palette::for_theme(pref.resolve(system));
-                    let light = palette.email_body_appearance(false);
+                    let light = palette.email_body_appearance(MessageBody::LightPaper);
                     assert!(!light.dark);
                     assert_eq!(light.prepare_document(source, &fonts), expected, "{pref:?}, {system:?}");
-                    let following = palette.email_body_appearance(true);
+                    let following = palette.email_body_appearance(MessageBody::MatchTheme);
                     assert_eq!(following.dark, palette.is_dark());
                     if following.dark {
                         assert_eq!(following.paper, color_rgb(palette.message_surface()));
