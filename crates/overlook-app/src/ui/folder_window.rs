@@ -298,10 +298,14 @@ impl MailWindow {
         }
         let fonts_changed = self.prefs.fonts != prefs.fonts;
         let shortcuts_changed = self.prefs.shortcuts != prefs.shortcuts;
+        let renderer_changed = self.prefs.message_renderer != prefs.message_renderer;
         self.prefs = prefs;
         self.account_prefs = account_prefs;
-        if self.prefs.prefer_plain_text {
+        if self.prefs.prefer_plain_text || renderer_changed {
             self.prerender = None;
+        }
+        if renderer_changed {
+            self.browser_bodies.borrow_mut().clear();
         }
         if fonts_changed && crate::theme::current_fonts(cx) != self.prefs.fonts {
             crate::theme::apply_fonts(&self.prefs.fonts, cx);

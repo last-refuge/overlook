@@ -1,6 +1,8 @@
 //! Tiled Chromium document. The native reader scrolls this full-height surface;
 //! Chromium only supplies visible tiles and handles live DOM input.
-use crate::browser_engine::{BrowserEvent, BrowserHandle, TileKey, MAX_DOCUMENT_HEIGHT, MAX_DOCUMENT_WIDTH, MAX_VIEW_WIDTH, MIN_ZOOM, TILE_HEIGHT};
+use crate::browser_engine::{BrowserEvent, TileKey, MAX_DOCUMENT_HEIGHT, MAX_DOCUMENT_WIDTH, MAX_VIEW_WIDTH, MIN_ZOOM, TILE_HEIGHT};
+use crate::message_renderer::DocumentHandle;
+use overlook_core::MessageRenderer;
 use gpui_kit::base::AutoScroll;
 use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
@@ -124,7 +126,7 @@ pub fn is_rendered(document: &str, allow_remote: bool, dark_paper: Option<u32>, 
 /// it later shows it at once. The Chromium process is released when done.
 pub fn prerender(document: String, allow_remote: bool, dark_paper: Option<u32>, size: (u32, f64), cx: &mut App) -> Task<()> {
     let key = render_key(document_hash(&document, allow_remote, dark_paper), size);
-    let browser = BrowserHandle::new_sized_background(document, allow_remote, dark_paper, Some(size));
+    let browser = DocumentHandle::new_sized_background(document, allow_remote, dark_paper, Some(size));
     browser.visible_range(0, VIEWPORT_HEIGHT);
     let (waker, notified, mut rx) = EventWaker::new();
     let event_waker = waker.clone();
@@ -291,8 +293,8 @@ impl RetryDocument {
         Self { html: Arc::from(html), allow_remote, dark_paper }
     }
 
-    fn start(&self, size: Option<(u32, f64)>) -> BrowserHandle {
-        BrowserHandle::new_sized(self.html.to_string(), self.allow_remote, self.dark_paper, size)
+    fn start(&self, size: Option<(u32, f64)>) -> DocumentHandle {
+        DocumentHandle::new_sized(self.html.to_string(), self.allow_remote, self.dark_paper, size)
     }
 }
 
@@ -326,7 +328,7 @@ pub struct Shrunk {
 impl EventEmitter<FitChanged> for BrowserBody {}
 
 pub struct BrowserBody {
-    browser: BrowserHandle,
+    browser: DocumentHandle,
     waker: EventWaker,
     prepared: RetryDocument,
     document_hash: u64,
@@ -378,7 +380,7 @@ impl BrowserBody {
     ) -> Self {
         let (waker, notified, mut rx) = EventWaker::new();
         // Event-driven wakeup loop: sleeps with zero wakeups while idle, and exits
-        // immediately once `BrowserBody` and its `BrowserHandle` are dropped.
+        // immediately once `BrowserBody` and its `DocumentHandle` are dropped.
         cx.spawn(async move |this, cx| {
             while rx.recv().await.is_some() {
                 notified.store(false, Ordering::SeqCst);
@@ -403,7 +405,7 @@ impl BrowserBody {
                 tiles.insert(TileKey { left: tile.left, top: tile.top }, tile.width, tile.height, tile.image.clone());
             }
         }
-        let browser = BrowserHandle::new_sized(prepared.html.to_string(), allow_remote, dark_paper, size);
+        let browser = DocumentHandle::new_sized(prepared.html.to_string(), allow_remote, dark_paper, size);
         let event_waker = waker.clone();
         browser.on_event(move || event_waker.wake());
         Self {
@@ -1225,7 +1227,7 @@ impl Render for BrowserBody {
             })
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.error.is_some() || !this.focus.contains_focused(window, cx)
-                    || !browser_handles_key(&event.keystroke)
+                    || !browser_handles_key(&event.keystroke, this.browser.renderer())
                 {
                     return;
                 }
@@ -1235,7 +1237,7 @@ impl Render for BrowserBody {
             }))
             .capture_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
                 if this.error.is_some() || !this.focus.contains_focused(window, cx)
-                    || !browser_handles_key(&event.keystroke)
+                    || !browser_handles_key(&event.keystroke, this.browser.renderer())
                 {
                     return;
                 }
@@ -1319,9 +1321,12 @@ fn visible_columns(bounds: Bounds<Pixels>, mask: Bounds<Pixels>) -> (u32, u32) {
 
 /// A mail surface is read-only. Keep application shortcuts such as Ctrl+R
 /// outside Chromium (where they could reload the document or open browser UI).
-fn browser_handles_key(stroke: &Keystroke) -> bool {
+fn browser_handles_key(stroke: &Keystroke, renderer: MessageRenderer) -> bool {
     if stroke.modifiers.control || stroke.modifiers.platform {
         return matches!(stroke.key.as_str(), "a" | "c");
+    }
+    if renderer == MessageRenderer::Blitz {
+        return false;
     }
     matches!(stroke.key.as_str(), "tab" | "enter" | "escape")
         || (stroke.modifiers.shift
@@ -1333,7 +1338,7 @@ fn browser_handles_key(stroke: &Keystroke) -> bool {
 
 fn document_hash(document: &str, allow_remote: bool, dark_paper: Option<u32>) -> u64 {
     let mut hasher = DefaultHasher::new();
-    (document, allow_remote, dark_paper).hash(&mut hasher);
+    (document, allow_remote, dark_paper, crate::message_renderer::current()).hash(&mut hasher);
     hasher.finish()
 }
 fn local_position(position: Point<Pixels>, bounds: Bounds<Pixels>) -> (f64, f64) {

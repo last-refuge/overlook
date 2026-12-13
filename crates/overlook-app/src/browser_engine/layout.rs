@@ -3,8 +3,8 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::json;
 
 pub const MIN_ZOOM: f32 = 0.65;
-const OVERFLOW_SLACK: u32 = 8;
-const TILE_WIDTH: u32 = 1024;
+pub(crate) const OVERFLOW_SLACK: u32 = 8;
+pub(crate) const TILE_WIDTH: u32 = 1024;
 pub const TILE_HEIGHT: u32 = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -13,7 +13,7 @@ pub(super) struct Fit {
     pub(super) width: u32,
 }
 
-pub(super) fn wanted_tiles(rows: (u32, u32), columns: (u32, u32), document: (u32, u32), column_width: u32) -> Vec<TileKey> {
+pub(crate) fn wanted_tiles(rows: (u32, u32), columns: (u32, u32), document: (u32, u32), column_width: u32) -> Vec<TileKey> {
     let (top, bottom) = rows;
     let (width, height) = document;
     let end = bottom.saturating_add(TILE_HEIGHT).min(height);

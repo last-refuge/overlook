@@ -34,12 +34,15 @@ use std::{
 mod input;
 mod layout;
 mod resources;
-use resources::{PublicResolver, ResourceWorkers};
+
+pub(crate) use resources::{anonymous_agent, fetch_resource, MAX_PENDING_RESOURCES, MAX_QUEUED_RESOURCES, MAX_RESOURCE_TOTAL};
+use resources::ResourceWorkers;
 #[cfg(test)]
 use resources::ResourceJob;
 pub use layout::{MIN_ZOOM, TILE_HEIGHT};
+pub(crate) use layout::{wanted_tiles, OVERFLOW_SLACK, TILE_WIDTH};
 
-const MAX_HTML: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_HTML: usize = 8 * 1024 * 1024;
 const MAX_PACKET: usize = 32 * 1024 * 1024;
 const MAX_RESOURCE: u64 = 8 * 1024 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -118,7 +121,7 @@ pub fn set_prewarm(on: bool) {
     set_pool_flag(&POOL_PAUSED, !on);
 }
 
-pub fn set_plain_text_only(on: bool) {
+pub fn set_chromium_idle(on: bool) {
     set_pool_flag(&POOL_PLAIN_TEXT, on);
 }
 
@@ -1325,21 +1328,7 @@ impl Actor {
             }),
         )?;
         let csp_ready_seq = Some(cdp.document_content_calls);
-        // Per-document anonymous agent: cookie-less, no proxy, PublicResolver-checked on every
-        // connection, with TLS keep-alive pooling across resources of the same document.
-        let config = ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .max_idle_connections(16)
-            .max_idle_connections_per_host(8)
-            .max_response_header_size(16384)
-            .timeout_global(Some(Duration::from_secs(4)))
-            .build();
-        let agent = ureq::Agent::with_parts(
-            config,
-            ureq::unversioned::transport::DefaultConnector::default(),
-            PublicResolver,
-        );
+        let agent = anonymous_agent();
         Ok(Self {
             cdp,
             allow_remote,
@@ -1561,7 +1550,7 @@ impl Actor {
     }
 }
 
-fn safe_link(s: &str) -> bool {
+pub(crate) fn safe_link(s: &str) -> bool {
     if s.len() > 8192 || s.chars().any(|c| c.is_control()) {
         return false;
     }
@@ -1668,7 +1657,7 @@ mod cancelled_resource_tests {
         let agent = ureq::Agent::with_parts(
             config,
             ureq::unversioned::transport::DefaultConnector::default(),
-            PublicResolver,
+            resources::PublicResolver,
         );
         let workers = ResourceWorkers::new(agent, stop);
         assert!(workers.jobs.try_send(ResourceJob {

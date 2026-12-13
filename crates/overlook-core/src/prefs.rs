@@ -31,6 +31,14 @@ pub enum MarkAsRead {
     Never,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum MessageRenderer {
+    #[default]
+    Chromium,
+    Blitz,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum RemoteImages {
@@ -267,6 +275,7 @@ pub struct Prefs {
     /// Use dark message bodies when the app's active theme is dark.
     pub dark_message_body: bool,
     pub prefer_plain_text: bool,
+    pub message_renderer: MessageRenderer,
     pub mark_as_read: MarkAsRead,
     pub mark_as_read_delay_secs: u32,
     pub reply_all_by_default: bool,
@@ -299,6 +308,16 @@ pub struct Prefs {
     pub shortcuts: crate::shortcuts::ShortcutPrefs,
 }
 
+impl Prefs {
+    pub fn chromium_idle(&self) -> bool {
+        self.prefer_plain_text || self.message_renderer == MessageRenderer::Blitz
+    }
+
+    pub fn dark_message_body_active(&self) -> bool {
+        self.dark_message_body && self.message_renderer == MessageRenderer::Chromium
+    }
+}
+
 impl Default for Prefs {
     fn default() -> Self {
         Self {
@@ -315,6 +334,7 @@ impl Default for Prefs {
             show_previews: true,
             dark_message_body: false,
             prefer_plain_text: false,
+            message_renderer: MessageRenderer::Chromium,
             mark_as_read: MarkAsRead::WhenSelected,
             mark_as_read_delay_secs: 3,
             reply_all_by_default: false,
@@ -520,16 +540,20 @@ mod tests {
         assert_eq!(p.time_zone, None);
         assert!(!p.dark_message_body);
         assert!(!p.prefer_plain_text);
+        assert_eq!(p.message_renderer, MessageRenderer::Chromium);
         let custom = Prefs {
             time_zone: Some(crate::tz::ZoneDefinition::Named("America/Toronto".into())),
             dark_message_body: true,
             prefer_plain_text: true,
+            message_renderer: MessageRenderer::Blitz,
             ..p
         };
         let restored: Prefs = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
         assert_eq!(restored.time_zone, custom.time_zone);
         assert!(restored.dark_message_body);
         assert!(restored.prefer_plain_text);
+        assert_eq!(restored.message_renderer, MessageRenderer::Blitz);
+        assert!(serde_json::to_string(&custom).unwrap().contains(r#""message_renderer":"blitz""#));
     }
 
     #[test]

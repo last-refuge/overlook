@@ -1,4 +1,4 @@
-use super::{allowed_url, browser_handles_key, browser_key, document_hash, local_position};
+use super::{allowed_url, browser_handles_key, browser_key, document_hash, local_position, MessageRenderer};
 use crate::browser_engine::{TileKey, TILE_LIMIT};
 use gpui_kit::{point, px, size, Bounds, Keystroke};
 
@@ -50,12 +50,12 @@ fn tile(top: u32, revision: u64, value: u8) -> super::EncodedTile {
 }
 
 // Exercise the real worker and frontend ownership without a GUI or BGRA decode.
-fn chromium_cache_fixture() -> super::BrowserHandle {
+fn chromium_cache_fixture() -> crate::browser_engine::BrowserHandle {
     let sections = (0..32)
         .map(|i| format!("<section style='height:512px;background:rgb({},{},{})'></section>",
             i * 7, i * 3, i * 5))
         .collect::<String>();
-    let handle = super::BrowserHandle::new(
+    let handle = crate::browser_engine::BrowserHandle::new(
         format!("<html><head><style>html,body{{margin:0;padding:0}}</style></head><body>{sections}</body></html>"),
         false,
         None,
@@ -67,7 +67,7 @@ fn chromium_cache_fixture() -> super::BrowserHandle {
 }
 
 fn drain_frontend_tiles(
-    handle: &super::BrowserHandle,
+    handle: &crate::browser_engine::BrowserHandle,
     tiles: &mut super::Tiles<Vec<u8>>,
 ) -> (usize, Vec<(TileKey, u64)>) {
     let mut count = 0;
@@ -100,7 +100,7 @@ fn drain_frontend_tiles(
 }
 
 fn populate_chromium_frontend(
-    handle: &super::BrowserHandle,
+    handle: &crate::browser_engine::BrowserHandle,
     tiles: &mut super::Tiles<Vec<u8>>,
 ) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -462,22 +462,32 @@ fn safe_link_schemes_only() {
     }
 }
 #[test]
+fn blitz_only_takes_copy_and_select_all() {
+    assert!(browser_handles_key(&Keystroke::parse("ctrl-c").unwrap(), MessageRenderer::Blitz));
+    assert!(browser_handles_key(&Keystroke::parse("ctrl-a").unwrap(), MessageRenderer::Blitz));
+    for key in ["tab", "enter", "escape", "shift-down"] {
+        assert!(!browser_handles_key(&Keystroke::parse(key).unwrap(), MessageRenderer::Blitz), "{key}");
+    }
+}
+
+#[test]
 fn application_shortcuts_do_not_reach_chromium() {
-    assert!(browser_handles_key(&Keystroke::parse("ctrl-c").unwrap()));
-    assert!(browser_handles_key(&Keystroke::parse("ctrl-a").unwrap()));
+    assert!(browser_handles_key(&Keystroke::parse("ctrl-c").unwrap(), MessageRenderer::Chromium));
+    assert!(browser_handles_key(&Keystroke::parse("ctrl-a").unwrap(), MessageRenderer::Chromium));
     for key in [
         "down", "up", "left", "right", "pageup", "pagedown", "home", "end",
     ] {
-        assert!(!browser_handles_key(&Keystroke::parse(key).unwrap()));
+        assert!(!browser_handles_key(&Keystroke::parse(key).unwrap(), MessageRenderer::Chromium));
     }
     assert!(browser_handles_key(
-        &Keystroke::parse("shift-down").unwrap()
+        &Keystroke::parse("shift-down").unwrap(),
+        MessageRenderer::Chromium
     ));
-    assert!(browser_handles_key(&Keystroke::parse("tab").unwrap()));
-    assert!(browser_handles_key(&Keystroke::parse("enter").unwrap()));
-    assert!(!browser_handles_key(&Keystroke::parse("ctrl-r").unwrap()));
-    assert!(!browser_handles_key(&Keystroke::parse("ctrl-v").unwrap()));
-    assert!(!browser_handles_key(&Keystroke::parse("j").unwrap()));
+    assert!(browser_handles_key(&Keystroke::parse("tab").unwrap(), MessageRenderer::Chromium));
+    assert!(browser_handles_key(&Keystroke::parse("enter").unwrap(), MessageRenderer::Chromium));
+    assert!(!browser_handles_key(&Keystroke::parse("ctrl-r").unwrap(), MessageRenderer::Chromium));
+    assert!(!browser_handles_key(&Keystroke::parse("ctrl-v").unwrap(), MessageRenderer::Chromium));
+    assert!(!browser_handles_key(&Keystroke::parse("j").unwrap(), MessageRenderer::Chromium));
 }
 
 #[test]

@@ -146,7 +146,7 @@ impl MailWindow {
         cx: &mut Context<Self>,
     ) -> (AnyElement, usize) {
         let reading = key.starts_with(MESSAGE_KEY);
-        let appearance = cx.palette().email_body_appearance(reading && self.prefs.dark_message_body);
+        let appearance = cx.palette().email_body_appearance(reading && self.prefs.dark_message_body_active());
         if reading && !self.live_browser_messages.borrow().contains(&key) {
             return (self.message_text_fallback(original, &key, appearance, cx), 0);
         }
@@ -457,7 +457,9 @@ impl MailWindow {
     }
 
     pub(super) fn reading_plain_text(&self) -> bool {
-        self.prefs.prefer_plain_text || !crate::browser_engine::browser_available()
+        self.prefs.prefer_plain_text
+            || (self.prefs.message_renderer == overlook_core::MessageRenderer::Chromium
+                && !crate::browser_engine::browser_available())
     }
 
     pub(super) fn toggle_plain_text(&mut self, cx: &mut Context<Self>) {
@@ -559,7 +561,7 @@ impl MailWindow {
             .map(|l| (overlook_core::sidebar::folder_title(&l.name).to_owned(), p.label_color(l.color.as_deref())))
             .collect();
         let newest = self.thread.iter().max_by_key(|m| m.date).cloned();
-        let dark_body = p.email_body_appearance(self.prefs.dark_message_body).dark;
+        let dark_body = p.email_body_appearance(self.prefs.dark_message_body_active()).dark;
         let body_theme_label = if dark_body { "Use light message body" } else { "Use dark message body" };
 
         let header = v_flex()
@@ -580,7 +582,7 @@ impl MailWindow {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(summary.subject.clone()),
                     )
-                    .when(p.is_dark() && newest.is_some(), |d| {
+                    .when(p.is_dark() && newest.is_some() && self.prefs.message_renderer == MessageRenderer::Chromium, |d| {
                         d.child(
                             Button::new("message-body-appearance")
                                 .ghost()
@@ -595,7 +597,9 @@ impl MailWindow {
                     })
                     .when(newest.is_some(), |d| {
                         let plain = self.prefs.prefer_plain_text;
-                        let forced = !plain && !crate::browser_engine::browser_available();
+                        let forced = !plain
+                            && self.prefs.message_renderer == overlook_core::MessageRenderer::Chromium
+                            && !crate::browser_engine::browser_available();
                         let label = if forced {
                             "Plain text: no Chromium-based browser was found"
                         } else if plain {

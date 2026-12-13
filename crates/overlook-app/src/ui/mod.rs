@@ -1473,7 +1473,8 @@ impl MailWindow {
         .detach();
         // Keep a Chromium started so the first message opens without its launch (paused while
         // hidden: see `browser_engine::set_prewarm`).
-        crate::browser_engine::set_plain_text_only(this.prefs.prefer_plain_text);
+        crate::message_renderer::set(this.prefs.message_renderer);
+        crate::browser_engine::set_chromium_idle(this.prefs.chromium_idle());
         crate::browser_engine::prewarm();
         cx.spawn(async move |this, cx| loop {
             let found = cx.background_spawn(async { crate::browser_engine::detect_browser() }).await;
@@ -3988,7 +3989,7 @@ impl MailWindow {
             return;
         }
         let store = self.store.clone();
-        let appearance = cx.palette().email_body_appearance(self.prefs.dark_message_body);
+        let appearance = cx.palette().email_body_appearance(self.prefs.dark_message_body_active());
         let fonts = self.prefs.fonts.clone();
         self.prerender = Some(cx.spawn(async move |this, cx| {
             // Let the open message paint and quick j/k runs settle before starting.

@@ -54,15 +54,15 @@ fn browser_discovery_skips_relative_path_entries_and_non_executables() {
 fn plain_text_mode_and_hidden_windows_pause_the_pool_independently() {
     let saved = (POOL_PAUSED.load(Ordering::Acquire), POOL_PLAIN_TEXT.load(Ordering::Acquire));
     set_prewarm(true);
-    set_plain_text_only(false);
+    set_chromium_idle(false);
     assert!(!pool_paused());
-    set_plain_text_only(true);
+    set_chromium_idle(true);
     assert!(pool_paused());
     set_prewarm(false);
     set_prewarm(true);
     assert!(pool_paused());
     set_prewarm(false);
-    set_plain_text_only(false);
+    set_chromium_idle(false);
     assert!(pool_paused());
     set_prewarm(true);
     assert!(!pool_paused());

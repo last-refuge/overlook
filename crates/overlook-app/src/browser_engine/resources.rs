@@ -11,10 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const MAX_PENDING_RESOURCES: usize = 8;
+pub(crate) const MAX_PENDING_RESOURCES: usize = 8;
 pub(super) const RESOURCE_WORKER_THREADS: usize = 8;
-pub(super) const MAX_QUEUED_RESOURCES: usize = 128;
-pub(super) const MAX_RESOURCE_TOTAL: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_QUEUED_RESOURCES: usize = 128;
+pub(crate) const MAX_RESOURCE_TOTAL: usize = 32 * 1024 * 1024;
 
 pub(super) struct ResourceJob {
     pub(super) url: String,
@@ -278,7 +278,25 @@ pub(super) fn public_ip(ip: IpAddr) -> bool {
         }
     }
 }
-pub(super) fn fetch_resource(agent: &ureq::Agent, url: &str, kind: &str) -> Result<(String, Vec<u8>)> {
+// Per-document anonymous agent: cookie-less, no proxy, PublicResolver-checked on every
+// connection, with TLS keep-alive pooling across resources of the same document.
+pub(crate) fn anonymous_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .max_idle_connections(16)
+        .max_idle_connections_per_host(8)
+        .max_response_header_size(16384)
+        .timeout_global(Some(Duration::from_secs(4)))
+        .build();
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        PublicResolver,
+    )
+}
+
+pub(crate) fn fetch_resource(agent: &ureq::Agent, url: &str, kind: &str) -> Result<(String, Vec<u8>)> {
     fetch_resource_limited(agent, url, kind, MAX_RESOURCE)
 }
 
@@ -350,21 +368,20 @@ pub(super) fn fetch_resource_limited(agent: &ureq::Agent, url: &str, kind: &str,
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let image = matches!(
+        mime.as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif" | "image/svg+xml"
+    );
+    let font = matches!(
+        mime.as_str(),
+        "font/woff" | "font/woff2" | "font/ttf" | "font/otf" | "application/font-woff"
+    );
+    let stylesheet = mime == "text/css";
     let allowed = match kind {
-        "Image" => matches!(
-            mime.as_str(),
-            "image/png"
-                | "image/jpeg"
-                | "image/gif"
-                | "image/webp"
-                | "image/avif"
-                | "image/svg+xml"
-        ),
-        "Font" => matches!(
-            mime.as_str(),
-            "font/woff" | "font/woff2" | "font/ttf" | "font/otf" | "application/font-woff"
-        ),
-        "Stylesheet" => mime == "text/css",
+        "Image" => image,
+        "Font" => font,
+        "Stylesheet" => stylesheet,
+        "Any" => image || font || stylesheet,
         _ => false,
     };
     if !allowed {
