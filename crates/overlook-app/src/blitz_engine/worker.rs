@@ -287,6 +287,8 @@ impl Worker {
                 }
                 if let Some(url) = self.link_at(x, y) {
                     outbox.emit(BrowserEvent::Link(url));
+                } else if self.toggle_details_at(x, y) {
+                    self.invalidate(outbox);
                 }
             }
             _ => {}
@@ -324,6 +326,32 @@ impl Worker {
             node = current.parent.and_then(|parent| document.get_node(parent));
         }
         None
+    }
+
+    fn toggle_details_at(&mut self, x: f64, y: f64) -> bool {
+        let (x, y) = self.page_point(x, y);
+        let Some(document) = self.document.as_mut() else { return false };
+        let details = {
+            let document: &BaseDocument = document.as_ref();
+            let Some(hit) = document.hit(x, y) else { return false };
+            let mut node = document.get_node(hit.node_id);
+            let mut found = None;
+            while let Some(current) = node {
+                let parent = current.parent.and_then(|parent| document.get_node(parent));
+                let is_summary = current.element_data().is_some_and(|e| matches!(e.name.local.as_ref(), "summary"));
+                let in_details = parent.and_then(|p| p.element_data()).is_some_and(|e| matches!(e.name.local.as_ref(), "details"));
+                if is_summary && in_details {
+                    found = current.parent;
+                    break;
+                }
+                node = parent;
+            }
+            found
+        };
+        let Some(details) = details else { return false };
+        document.as_mut().toggle_details_open(details);
+        self.fit = paint::fit(document.as_mut(), self.width, self.scale);
+        true
     }
 
     fn selected_text(&self) -> String {

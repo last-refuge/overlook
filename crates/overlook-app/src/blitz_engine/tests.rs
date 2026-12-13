@@ -274,3 +274,14 @@ fn narrow_mail_keeps_full_size() {
     let Some(BrowserEvent::Layout { zoom, document_width, .. }) = events.last() else { unreachable!() };
     assert_eq!((*zoom, *document_width), (1.0, WIDTH));
 }
+
+#[test]
+fn clicking_a_summary_opens_message_history() {
+    let handle = start("<details><summary style='display:block;height:30px'>Message history</summary><p style='height:400px'>Earlier reply</p></details>");
+    let (_, events) = first_tile(&handle);
+    let closed = layout_height(&events);
+    handle.mouse("mousePressed", 10.0, 10.0, "left", 1, 1);
+    handle.mouse("mouseReleased", 10.0, 10.0, "left", 0, 1);
+    let opened = layout_height(&wait_for(&handle, |e| matches!(e, BrowserEvent::Layout { height, .. } if *height > closed)));
+    assert!(opened >= closed + 400, "closed {closed}, opened {opened}");
+}
