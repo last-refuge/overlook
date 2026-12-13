@@ -16,7 +16,7 @@ use blitz_paint::paint_scene;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use peniko::{kurbo::Rect, Fill};
 
-use super::{resources::MailResources, Command, MouseKind, Outbox};
+use super::{resources::MailResources, text, Command, MouseKind, Outbox};
 use crate::browser_engine::{safe_link, BrowserEvent, MAX_HTML};
 
 const TILE: u32 = 512;
@@ -35,8 +35,7 @@ struct Drag {
 
 struct Worker {
     html: String,
-    allow_remote: bool,
-    wake: Weak<Sender<Command>>,
+    resources: Arc<MailResources>,
     resources_loaded: bool,
     document: Option<HtmlDocument>,
     width: u32,
@@ -47,7 +46,6 @@ struct Worker {
     sent: VecDeque<u32>,
     pending: VecDeque<u32>,
     drag: Option<Drag>,
-    all_selected: bool,
 }
 
 pub(super) fn run(
@@ -64,8 +62,7 @@ pub(super) fn run(
     }
     let mut worker = Worker {
         html: with_reader_style(html),
-        allow_remote,
-        wake,
+        resources: Arc::new(MailResources::new(allow_remote, wake)),
         resources_loaded: false,
         document: None,
         width: 0,
@@ -76,7 +73,6 @@ pub(super) fn run(
         sent: VecDeque::new(),
         pending: VecDeque::new(),
         drag: None,
-        all_selected: false,
     };
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         if let Some((width, scale)) = size {
@@ -112,9 +108,9 @@ impl Worker {
         match command {
             Command::Resize { width, scale } => self.layout(width, scale, outbox),
             Command::EnableRemote => {
-                self.allow_remote = true;
-                if self.document.take().is_some() {
-                    self.layout(self.width, self.scale, outbox);
+                self.resources.allow_remote();
+                if self.document.is_some() {
+                    self.build_document(outbox);
                 }
             }
             Command::ResourcesLoaded => self.resources_loaded = true,
@@ -134,14 +130,13 @@ impl Worker {
             Command::Mouse { kind, x, y, primary, buttons } => self.mouse(kind, x, y, primary, buttons, outbox),
             Command::CopySelection => outbox.emit(BrowserEvent::Selection(self.selected_text())),
             Command::SelectAll => {
-                if self.clear_selection() {
+                if self.document.as_mut().is_some_and(|document| text::select_all(document.as_mut())) {
                     self.invalidate(outbox);
                 }
-                self.all_selected = true;
             }
             Command::ContextMenu { x, y, request_id } => {
                 let has_selection = !self.selected_text().is_empty();
-                let has_content = !self.body_text().trim().is_empty();
+                let has_content = self.document.as_ref().is_some_and(|document| text::has_text(document.as_ref()));
                 let link_url = self.link_at(x, y);
                 outbox.emit(BrowserEvent::ContextMenu { request_id, has_selection, has_content, link_url });
             }
@@ -151,31 +146,33 @@ impl Worker {
     fn layout(&mut self, width: u32, scale: f64, outbox: &Outbox) {
         let width = width.clamp(1, MAX_WIDTH);
         let scale = if scale.is_finite() { scale.clamp(0.5, 2.0) } else { 1.0 };
-        if self.document.is_some() && (width, scale) == (self.width, self.scale) {
-            self.invalidate(outbox);
-            return;
-        }
+        let changed = (width, scale) != (self.width, self.scale);
         self.width = width;
         self.scale = scale;
+        match self.document.as_mut() {
+            None => self.build_document(outbox),
+            Some(document) if changed => {
+                document.as_mut().set_viewport(viewport(width, scale));
+                self.height = relayout_after_resources(document.as_mut());
+                self.drag = None;
+                self.invalidate(outbox);
+            }
+            Some(_) => self.invalidate(outbox),
+        }
+    }
+
+    fn build_document(&mut self, outbox: &Outbox) {
         let mut document = HtmlDocument::from_html(
             &self.html,
             DocumentConfig {
-                net_provider: Some(Arc::new(MailResources::new(self.allow_remote, self.wake.clone()))),
-                viewport: Some(Viewport::new(
-                    device_px(width, scale),
-                    device_px(LAYOUT_VIEWPORT_HEIGHT, scale),
-                    scale as f32,
-                    ColorScheme::Light,
-                )),
+                net_provider: Some(self.resources.clone()),
+                viewport: Some(viewport(self.width, self.scale)),
                 ..Default::default()
             },
         );
-        document.as_mut().resolve_at_frame_time();
-        let height = document.as_ref().root_element().final_layout().size.height;
-        self.height = (height.ceil() as u32).clamp(1, MAX_DOCUMENT_HEIGHT);
+        self.height = relayout_after_resources(document.as_mut());
         self.document = Some(document);
         self.drag = None;
-        self.all_selected = false;
         self.invalidate(outbox);
     }
 
@@ -278,11 +275,10 @@ impl Worker {
     }
 
     fn clear_selection(&mut self) -> bool {
-        let all = std::mem::take(&mut self.all_selected);
-        let Some(document) = self.document.as_mut() else { return all };
-        let had = document.as_ref().get_selected_text().is_some_and(|text| !text.is_empty());
+        let Some(document) = self.document.as_mut() else { return false };
+        let had = !text::selected_text(document.as_ref()).is_empty();
         document.as_mut().clear_text_selection();
-        had || all
+        had
     }
 
     fn text_position(&self, x: f64, y: f64) -> Option<(NodeId, usize)> {
@@ -305,27 +301,13 @@ impl Worker {
     }
 
     fn selected_text(&self) -> String {
-        let text = if self.all_selected {
-            self.body_text()
-        } else {
-            self.document
-                .as_ref()
-                .and_then(|document| document.as_ref().get_selected_text())
-                .unwrap_or_default()
-        };
+        let text = self.document.as_ref().map(|document| text::selected_text(document.as_ref())).unwrap_or_default();
         truncate(text, MAX_SELECTION_BYTES)
     }
+}
 
-    fn body_text(&self) -> String {
-        let Some(document) = self.document.as_ref().map(|d| d.as_ref()) else { return String::new() };
-        document
-            .query_selector("body")
-            .ok()
-            .flatten()
-            .and_then(|body| document.get_node(body))
-            .map(|body| body.text_content())
-            .unwrap_or_default()
-    }
+fn viewport(width: u32, scale: f64) -> Viewport {
+    Viewport::new(device_px(width, scale), device_px(LAYOUT_VIEWPORT_HEIGHT, scale), scale as f32, ColorScheme::Light)
 }
 
 pub(super) fn relayout_after_resources(document: &mut BaseDocument) -> u32 {
@@ -334,8 +316,28 @@ pub(super) fn relayout_after_resources(document: &mut BaseDocument) -> u32 {
 }
 
 fn document_height(document: &BaseDocument) -> u32 {
-    let height = document.root_element().final_layout().size.height;
+    let height = document.root_element().final_layout().size.height.max(content_bottom(document));
     (height.ceil() as u32).clamp(1, MAX_DOCUMENT_HEIGHT)
+}
+
+fn content_bottom(document: &BaseDocument) -> f32 {
+    let mut bottom = 0f32;
+    let mut stack = vec![(document.root_element().id, 0f32)];
+    while let Some((id, parent_top)) = stack.pop() {
+        let Some(node) = document.get_node(id) else { continue };
+        let layout = node.final_layout();
+        let top = parent_top + layout.location.y;
+        bottom = bottom.max(top + layout.size.height);
+        let page_box = node.element_data().is_some_and(|e| matches!(e.name.local.as_ref(), "html" | "body"));
+        if node.is_scroll_container() && !page_box {
+            continue;
+        }
+        match node.layout_children.borrow().as_ref() {
+            Some(children) => stack.extend(children.iter().map(|child| (*child, top))),
+            None => stack.extend(node.children.iter().map(|child| (*child, top))),
+        }
+    }
+    bottom
 }
 
 fn device_px(css: u32, scale: f64) -> u32 {

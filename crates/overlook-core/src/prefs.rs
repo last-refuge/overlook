@@ -312,6 +312,10 @@ impl Prefs {
     pub fn chromium_idle(&self) -> bool {
         self.prefer_plain_text || self.message_renderer == MessageRenderer::Blitz
     }
+
+    pub fn dark_message_body_active(&self) -> bool {
+        self.dark_message_body && self.message_renderer == MessageRenderer::Chromium
+    }
 }
 
 impl Default for Prefs {

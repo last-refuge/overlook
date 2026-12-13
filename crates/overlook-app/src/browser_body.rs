@@ -2,6 +2,7 @@
 //! Chromium only supplies visible tiles and handles live DOM input.
 use crate::browser_engine::BrowserEvent;
 use crate::message_renderer::DocumentHandle;
+use overlook_core::MessageRenderer;
 use gpui_kit::base::AutoScroll;
 use gpui_kit::{prelude::*, *};
 use gpui_kit::component::button::Button;
@@ -1238,7 +1239,7 @@ impl Render for BrowserBody {
             })
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.error.is_some() || !this.focus.contains_focused(window, cx)
-                    || !browser_handles_key(&event.keystroke)
+                    || !browser_handles_key(&event.keystroke, this.browser.renderer())
                 {
                     return;
                 }
@@ -1248,7 +1249,7 @@ impl Render for BrowserBody {
             }))
             .capture_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
                 if this.error.is_some() || !this.focus.contains_focused(window, cx)
-                    || !browser_handles_key(&event.keystroke)
+                    || !browser_handles_key(&event.keystroke, this.browser.renderer())
                 {
                     return;
                 }
@@ -1275,9 +1276,12 @@ impl Render for BrowserBody {
 
 /// A mail surface is read-only. Keep application shortcuts such as Ctrl+R
 /// outside Chromium (where they could reload the document or open browser UI).
-fn browser_handles_key(stroke: &Keystroke) -> bool {
+fn browser_handles_key(stroke: &Keystroke, renderer: MessageRenderer) -> bool {
     if stroke.modifiers.control || stroke.modifiers.platform {
         return matches!(stroke.key.as_str(), "a" | "c");
+    }
+    if renderer == MessageRenderer::Blitz {
+        return false;
     }
     matches!(stroke.key.as_str(), "tab" | "enter" | "escape")
         || (stroke.modifiers.shift
@@ -1400,7 +1404,7 @@ fn browser_key(key: &str) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{allowed_url, browser_handles_key, browser_key, document_hash, local_position};
+    use super::{allowed_url, browser_handles_key, browser_key, document_hash, local_position, MessageRenderer};
     use gpui_kit::{point, px, size, Bounds, Keystroke};
 
     fn tiny_frame() -> std::sync::Arc<gpui_kit::RenderImage> {
@@ -1820,22 +1824,32 @@ mod tests {
         }
     }
     #[test]
+    fn blitz_only_takes_copy_and_select_all() {
+        assert!(browser_handles_key(&Keystroke::parse("ctrl-c").unwrap(), MessageRenderer::Blitz));
+        assert!(browser_handles_key(&Keystroke::parse("ctrl-a").unwrap(), MessageRenderer::Blitz));
+        for key in ["tab", "enter", "escape", "shift-down"] {
+            assert!(!browser_handles_key(&Keystroke::parse(key).unwrap(), MessageRenderer::Blitz), "{key}");
+        }
+    }
+
+    #[test]
     fn application_shortcuts_do_not_reach_chromium() {
-        assert!(browser_handles_key(&Keystroke::parse("ctrl-c").unwrap()));
-        assert!(browser_handles_key(&Keystroke::parse("ctrl-a").unwrap()));
+        assert!(browser_handles_key(&Keystroke::parse("ctrl-c").unwrap(), MessageRenderer::Chromium));
+        assert!(browser_handles_key(&Keystroke::parse("ctrl-a").unwrap(), MessageRenderer::Chromium));
         for key in [
             "down", "up", "left", "right", "pageup", "pagedown", "home", "end",
         ] {
-            assert!(!browser_handles_key(&Keystroke::parse(key).unwrap()));
+            assert!(!browser_handles_key(&Keystroke::parse(key).unwrap(), MessageRenderer::Chromium));
         }
         assert!(browser_handles_key(
-            &Keystroke::parse("shift-down").unwrap()
+            &Keystroke::parse("shift-down").unwrap(),
+            MessageRenderer::Chromium
         ));
-        assert!(browser_handles_key(&Keystroke::parse("tab").unwrap()));
-        assert!(browser_handles_key(&Keystroke::parse("enter").unwrap()));
-        assert!(!browser_handles_key(&Keystroke::parse("ctrl-r").unwrap()));
-        assert!(!browser_handles_key(&Keystroke::parse("ctrl-v").unwrap()));
-        assert!(!browser_handles_key(&Keystroke::parse("j").unwrap()));
+        assert!(browser_handles_key(&Keystroke::parse("tab").unwrap(), MessageRenderer::Chromium));
+        assert!(browser_handles_key(&Keystroke::parse("enter").unwrap(), MessageRenderer::Chromium));
+        assert!(!browser_handles_key(&Keystroke::parse("ctrl-r").unwrap(), MessageRenderer::Chromium));
+        assert!(!browser_handles_key(&Keystroke::parse("ctrl-v").unwrap(), MessageRenderer::Chromium));
+        assert!(!browser_handles_key(&Keystroke::parse("j").unwrap(), MessageRenderer::Chromium));
     }
 
     #[test]

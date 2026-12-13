@@ -169,9 +169,12 @@ process starts and no Chromium-based browser is needed; the warm Chromium pool i
 Inline `data:` images (including resolved CID attachments) are drawn. Remote images, fonts
 and stylesheets follow the same consent decision as Chromium and go through the same
 anonymous fetcher (HTTPS only, public addresses, bounded redirects, allowed content types,
-per-message request and byte budgets); every other scheme is refused. Bodies use
-light paper; the dark-paper adjustment is Chromium-only. Link clicks go through the same
-allow-list as Chromium, and drag selection, Copy, Select All and the context menu work.
+per-message request and byte budgets); every other scheme is refused. Bodies always use
+light paper, and the dark message body toggle is hidden, because the dark-paper adjustment
+is Chromium-only. Resizing re-lays out the same document without fetching again. Link clicks
+go through the same allow-list as Chromium. Drag selection, Select All, Copy (one line per
+rendered block, hidden text left out) and the context menu work; other keys such as Tab and
+Enter go to the app rather than the message.
 Known differences: blocked images show no alt text, some centred tables are left-aligned,
 `<caption>` is not drawn, and list indentation can differ. Switching renderer re-renders
 open messages. Reading as plain text still takes priority.

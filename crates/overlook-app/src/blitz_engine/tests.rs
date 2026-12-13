@@ -103,15 +103,51 @@ fn clicking_a_link_emits_only_safe_urls() {
 }
 
 #[test]
-fn select_all_copies_body_text_without_styles() {
-    let handle = start("<style>p{color:#123456}</style><p>First line</p><p>Second line</p>");
+fn select_all_copies_rendered_lines_without_styles_or_hidden_text() {
+    let handle = start(
+        "<style>p{color:#123456}</style><div style='display:none'>Preheader</div><p>First line</p>\n   <p>Second line</p>",
+    );
     first_tile(&handle);
     handle.select_all();
     handle.copy_selection();
     let events = wait_for(&handle, |e| matches!(e, BrowserEvent::Selection(_)));
     let Some(BrowserEvent::Selection(text)) = events.last() else { unreachable!() };
-    assert!(text.contains("First line") && text.contains("Second line"), "{text:?}");
-    assert!(!text.contains("color"), "{text:?}");
+    assert_eq!(text, "First line\nSecond line");
+}
+
+fn layout_height(events: &[BrowserEvent]) -> u32 {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            BrowserEvent::Layout { height, .. } => Some(*height),
+            _ => None,
+        })
+        .expect("a layout event")
+}
+
+#[test]
+fn resizing_rewraps_text_in_place() {
+    let handle = start(&"<p>Words that wrap when the column narrows.</p>".repeat(20));
+    let wide = layout_height(&wait_for(&handle, |e| matches!(e, BrowserEvent::Layout { .. })));
+    handle.resize(150, 900, 1.0);
+    let narrow = layout_height(&wait_for(&handle, |e| matches!(e, BrowserEvent::Layout { width: 150, .. })));
+    assert!(narrow > wide, "wide {wide}, narrow {narrow}");
+}
+
+#[test]
+fn overflowing_content_counts_toward_the_document_height() {
+    let handle = start("<div style='height:200px'><div style='height:800px;background:#0000ff'></div></div>");
+    let height = layout_height(&wait_for(&handle, |e| matches!(e, BrowserEvent::Layout { .. })));
+    assert!(height >= 800, "height {height}");
+}
+
+#[test]
+fn deeply_nested_mail_renders_without_crashing() {
+    let depth = 5_000;
+    let body = format!("{}deep{}", "<div>".repeat(depth), "</div>".repeat(depth));
+    let handle = start(&body);
+    first_tile(&handle);
 }
 
 #[test]

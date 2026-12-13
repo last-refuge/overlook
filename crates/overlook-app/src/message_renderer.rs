@@ -42,6 +42,13 @@ impl DocumentHandle {
         }
     }
 
+    pub fn renderer(&self) -> MessageRenderer {
+        match self {
+            Self::Chromium(_) => MessageRenderer::Chromium,
+            Self::Blitz(_) => MessageRenderer::Blitz,
+        }
+    }
+
     pub fn resize(&self, width: u32, max_height: u32, scale: f64) {
         match self {
             Self::Chromium(h) => h.resize(width, max_height, scale),

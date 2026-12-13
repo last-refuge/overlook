@@ -1,6 +1,10 @@
 use std::{
     collections::VecDeque,
-    sync::{mpsc::Sender, Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+        Arc, Mutex, Weak,
+    },
     thread,
 };
 
@@ -33,14 +37,18 @@ struct Shared {
 }
 
 pub(super) struct MailResources {
-    allow_remote: bool,
+    allow_remote: AtomicBool,
     shared: Arc<Shared>,
 }
 
 impl MailResources {
     pub(super) fn new(allow_remote: bool, wake: Weak<Sender<Command>>) -> Self {
         let shared = Shared { agent: anonymous_agent(), queue: Mutex::new(Queue::default()), wake };
-        Self { allow_remote, shared: Arc::new(shared) }
+        Self { allow_remote: AtomicBool::new(allow_remote), shared: Arc::new(shared) }
+    }
+
+    pub(super) fn allow_remote(&self) {
+        self.allow_remote.store(true, Ordering::Release);
     }
 }
 
@@ -52,7 +60,7 @@ impl NetProvider for MailResources {
                 Some((body, _)) => handler.bytes(url, Bytes::from(body)),
                 None => handler.error(url, "invalid data URL".into()),
             },
-            "https" if self.allow_remote => self.shared.enqueue(Job { url, handler }),
+            "https" if self.allow_remote.load(Ordering::Acquire) => self.shared.enqueue(Job { url, handler }),
             _ => handler.error(url, "remote content is not allowed".into()),
         }
     }

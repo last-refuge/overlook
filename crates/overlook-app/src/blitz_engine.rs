@@ -1,4 +1,5 @@
 mod resources;
+mod text;
 mod worker;
 
 use std::{
