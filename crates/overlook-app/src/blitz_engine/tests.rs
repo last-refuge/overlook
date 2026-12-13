@@ -60,7 +60,7 @@ fn lays_out_and_renders_the_first_tile() {
     let handle = start("<p style='color:#000'>Quarterly notes for the team</p>");
     let (image, events) = first_tile(&handle);
     let layout = events.iter().find_map(|e| match e {
-        BrowserEvent::Layout { width, height } => Some((*width, *height)),
+        BrowserEvent::Layout { width, height, .. } => Some((*width, *height)),
         _ => None,
     });
     let (width, height) = layout.expect("layout before tiles");
@@ -226,14 +226,14 @@ fn a_late_image_grows_the_document() {
             ..Default::default()
         },
     );
-    let before = super::worker::relayout_after_resources(document.as_mut());
+    let before = super::paint::fit(document.as_mut(), WIDTH, 1.0).height;
     let image = RgbaImage::from_pixel(100, 300, Rgba([0, 128, 0, 255]));
     let mut png = Vec::new();
     image.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).expect("encode test PNG");
     for (url, handler) in deferred.0.lock().expect("deferred lock").drain(..) {
         handler.bytes(url, blitz_traits::net::Bytes::from(png.clone()));
     }
-    let after = super::worker::relayout_after_resources(document.as_mut());
+    let after = super::paint::fit(document.as_mut(), WIDTH, 1.0).height;
     assert!(after >= before + 250, "before {before}, after {after}");
 }
 
@@ -247,4 +247,30 @@ fn lower_tiles_show_the_content_below_the_first_tile() {
     assert!(red[0] > 200 && red[1] < 60 && red[2] < 60, "pixel at document y=662: {red:?}");
     let blank = tile.get_pixel(10, 10).0;
     assert!(blank[1] > 200, "pixel at document y=522 should be page background: {blank:?}");
+}
+
+#[test]
+fn wide_mail_zooms_out_and_scrolls_sideways_past_the_minimum() {
+    let handle = start("<table width='800' style='width:800px'><tr><td>Wide newsletter column</td></tr></table>");
+    let events = wait_for(&handle, |e| matches!(e, BrowserEvent::Tile { top: 0, left: 0, .. }));
+    let (zoom, document_width) = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            BrowserEvent::Layout { zoom, document_width, .. } => Some((*zoom, *document_width)),
+            _ => None,
+        })
+        .expect("a layout event");
+    assert_eq!(zoom, crate::browser_engine::MIN_ZOOM);
+    assert!(document_width > WIDTH, "document width {document_width}");
+    let Some(BrowserEvent::Tile { width, view_width, .. }) = events.last() else { unreachable!() };
+    assert_eq!((*width, *view_width), (document_width, WIDTH));
+}
+
+#[test]
+fn narrow_mail_keeps_full_size() {
+    let handle = start("<p>Short note</p>");
+    let events = wait_for(&handle, |e| matches!(e, BrowserEvent::Layout { .. }));
+    let Some(BrowserEvent::Layout { zoom, document_width, .. }) = events.last() else { unreachable!() };
+    assert_eq!((*zoom, *document_width), (1.0, WIDTH));
 }

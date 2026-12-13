@@ -40,6 +40,8 @@ impl From<ApiError> for ProviderError {
 pub type TokenSink = Box<dyn Fn(&OAuthTokens) + Send + Sync>;
 /// Called once when Google rejects the refresh token, so the stored copy can be deleted.
 pub type InvalidationSink = Box<dyn Fn() + Send + Sync>;
+/// Performs one OAuth refresh: `oauth::refresh` in production, a script in tests.
+pub type TokenRefresher = Box<dyn Fn(&ClientConfig, &str) -> Result<OAuthTokens, AuthError> + Send + Sync>;
 
 // Session limits are shared with Microsoft sign-ins; see `crate::oauth`.
 pub use crate::oauth::{session_expiry, session_idle_expired, SessionExpiry, SESSION_IDLE_LIMIT_MS, SESSION_MAX_AGE_MS};
@@ -54,6 +56,7 @@ pub struct GmailClient {
     tokens: Mutex<OAuthTokens>,
     on_tokens: TokenSink,
     on_invalidated: Option<InvalidationSink>,
+    refresher: TokenRefresher,
     agent: ureq::Agent,
     last_request: Mutex<Option<Instant>>,
     /// Allows concurrent requests (read lock) while draining them before revocation (write lock).
@@ -82,11 +85,17 @@ impl GmailClient {
             .timeout_global(Some(Duration::from_secs(40)))
             .build()
             .into();
-        Self { config, tokens: Mutex::new(tokens), on_tokens, on_invalidated: None, agent, last_request: Mutex::new(None), session_lock: RwLock::new(()), refresh_lock: Mutex::new(()), active: AtomicBool::new(true), api_base: API_BASE.into(), batch_url: BATCH_URL.into(), budget: super::quota::QuotaBudget::new() }
+        Self { config, tokens: Mutex::new(tokens), on_tokens, on_invalidated: None, refresher: Box::new(oauth::refresh), agent, last_request: Mutex::new(None), session_lock: RwLock::new(()), refresh_lock: Mutex::new(()), active: AtomicBool::new(true), api_base: API_BASE.into(), batch_url: BATCH_URL.into(), budget: super::quota::QuotaBudget::new() }
     }
 
     pub fn with_on_invalidated(mut self, sink: InvalidationSink) -> Self {
         self.on_invalidated = Some(sink);
+        self
+    }
+
+    #[cfg(any(test, feature = "fake-servers"))]
+    pub fn with_refresher(mut self, refresher: TokenRefresher) -> Self {
+        self.refresher = refresher;
         self
     }
 
@@ -156,7 +165,7 @@ impl GmailClient {
         let Some(refresh) = current.refresh_token.as_deref() else {
             return Err(ApiError::Unauthorized);
         };
-        let result = oauth::refresh(&self.config, refresh);
+        let result = (self.refresher)(&self.config, refresh);
         self.accept_refresh(result)
     }
 
@@ -420,7 +429,12 @@ impl GmailClient {
                     let Some(reply_boundary) = content_type.split(';').map(str::trim).find_map(|p| p.strip_prefix("boundary=")).map(|b| b.trim_matches('"').to_owned()) else {
                         return Err(ApiError::Server("batch reply without a boundary".into()));
                     };
-                    return Ok(parse_batch_reply(&text, &reply_boundary, paths.len()));
+                    let parts = parse_batch_reply(&text, &reply_boundary, paths.len());
+                    if attempt == 0 && parts.iter().any(|p| matches!(p, Err(ApiError::Unauthorized))) {
+                        token = self.access_token(Some(&token))?;
+                        continue;
+                    }
+                    return Ok(parts);
                 }
                 401 if attempt == 0 => {
                     token = self.access_token(Some(&token))?;
@@ -722,5 +736,90 @@ mod batch_tests {
         assert_eq!(client.tokens().scope, expected);
         assert_eq!(*saved.lock().unwrap(), expected);
         assert!(client.has_scope(super::super::oauth::CALENDAR_SCOPE_MARKER));
+    }
+
+    #[test]
+    fn send_batch_refreshes_and_retries_when_outer_200_contains_inner_401() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let seen_auth = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let auth_clone = seen_auth.clone();
+        let worker = std::thread::spawn(move || {
+            let responses = [
+                "--b\r\nContent-Type: application/http\r\nContent-ID: <response-item0>\r\n\r\nHTTP/1.1 200 OK\r\n\r\n{\"id\":\"m0\"}\r\n--b\r\nContent-Type: application/http\r\nContent-ID: <response-item1>\r\n\r\nHTTP/1.1 401 Unauthorized\r\n\r\n{\"error\":{\"message\":\"Invalid Credentials\"}}\r\n--b--\r\n",
+                "--b\r\nContent-Type: application/http\r\nContent-ID: <response-item0>\r\n\r\nHTTP/1.1 200 OK\r\n\r\n{\"id\":\"m0\"}\r\n--b\r\nContent-Type: application/http\r\nContent-ID: <response-item1>\r\n\r\nHTTP/1.1 200 OK\r\n\r\n{\"id\":\"m1\"}\r\n--b--\r\n",
+                "--b\r\nContent-Type: application/http\r\nContent-ID: <response-item0>\r\n\r\nHTTP/1.1 401 Unauthorized\r\n\r\n{\"error\":{\"message\":\"Still bad\"}}\r\n--b--\r\n",
+                "--b\r\nContent-Type: application/http\r\nContent-ID: <response-item0>\r\n\r\nHTTP/1.1 401 Unauthorized\r\n\r\n{\"error\":{\"message\":\"Still bad\"}}\r\n--b--\r\n",
+            ];
+            for body in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            length = v.trim().parse().unwrap_or(0);
+                        } else if k.eq_ignore_ascii_case("authorization") {
+                            auth_clone.lock().unwrap().push(v.trim().to_owned());
+                        }
+                    }
+                }
+                let mut req_body = vec![0u8; length];
+                reader.read_exact(&mut req_body).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: multipart/mixed; boundary=b\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let now = overlook_core::time::now();
+        let refreshes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refreshes_clone = refreshes.clone();
+        let saved_tokens = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let saved_clone = saved_tokens.clone();
+        let client = GmailClient::new(
+            ClientConfig { client_id: "synthetic".into(), client_secret: None },
+            OAuthTokens { access_token: "old-tok".into(), refresh_token: Some("ref".into()), expires_at: now + 3_600_000, scope: None, signed_in_at: now },
+            Box::new(move |t| saved_clone.lock().unwrap().push(t.access_token.clone())),
+        )
+        .with_test_endpoint(endpoint)
+        .with_refresher(Box::new(move |_, refresh| {
+            assert_eq!(refresh, "ref");
+            let n = refreshes_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(OAuthTokens {
+                access_token: format!("fresh-tok-{n}"),
+                refresh_token: Some("ref".into()),
+                expires_at: overlook_core::time::now() + 3_600_000,
+                scope: None,
+                signed_in_at: 0,
+            })
+        }));
+
+        let parts = client.batch_get(&["messages/m0".into(), "messages/m1".into()]).unwrap();
+        assert_eq!(parts[0].as_ref().unwrap()["id"], "m0");
+        assert_eq!(parts[1].as_ref().unwrap()["id"], "m1");
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+        assert_eq!(*saved_tokens.lock().unwrap(), ["fresh-tok-1"]);
+
+        // Persistent inner 401 refreshes once, retries once, and surfaces Unauthorized without looping.
+        let parts2 = client.batch_get(&["messages/m0".into()]).unwrap();
+        assert_eq!(parts2, vec![Err(ApiError::Unauthorized)]);
+        assert_eq!(refreshes.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *seen_auth.lock().unwrap(),
+            ["Bearer old-tok", "Bearer fresh-tok-1", "Bearer fresh-tok-1", "Bearer fresh-tok-2"]
+        );
+        worker.join().unwrap();
     }
 }

@@ -158,6 +158,7 @@ impl MailWindow {
         let edit_id = id.clone();
         Some(
             v_flex()
+                .flex_none()
                 .px(px(16.))
                 .py(px(8.))
                 .gap(px(8.))

@@ -292,7 +292,7 @@ pub struct Attachment {
 impl Attachment {
     /// An image the HTML body embeds with a `cid:` reference.
     pub fn is_inline_image(&self) -> bool {
-        self.content_id.is_some() && self.mime_type.starts_with("image/")
+        self.content_id.is_some() && is_safe_raster_image_mime(&self.mime_type)
     }
 
     pub fn is_pdf(&self) -> bool {
@@ -332,6 +332,19 @@ pub fn file_badge(filename: &str) -> String {
         .filter(|e| !e.is_empty() && e.len() <= 4 && *e != filename)
         .map(|e| e.to_uppercase())
         .unwrap_or_else(|| "FILE".to_owned())
+}
+
+fn is_safe_raster_image_mime(mime_type: &str) -> bool {
+    let mime = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        mime.as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/avif"
+    )
 }
 
 /// Collapses whitespace and strips invisible Unicode formatting/preheader-spacer characters
@@ -1242,6 +1255,41 @@ mod tests {
     fn human_sizes() {
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(2_457_600), "2.3 MB");
+    }
+
+    #[test]
+    fn inline_image_allowlists_safe_raster_mimes_only() {
+        let mk = |mime: &str, cid: Option<&str>| Attachment {
+            id: AttachmentId::from("a1"),
+            message_id: MessageId::from("m1"),
+            filename: "inline.bin".into(),
+            mime_type: mime.into(),
+            size_bytes: 10,
+            local_path: None,
+            provider_id: None,
+            content_id: cid.map(str::to_owned),
+        };
+        for safe in [
+            "image/png",
+            "IMAGE/JPEG",
+            "image/gif; name=\"x.gif\"",
+            " Image/WebP ; charset=binary ",
+            "image/bmp",
+            "image/avif",
+        ] {
+            assert!(mk(safe, Some("cid-1")).is_inline_image(), "{safe}");
+            assert!(!mk(safe, None).is_inline_image(), "{safe} without cid");
+        }
+        for unsafe_or_bad in [
+            "image/svg+xml",
+            "IMAGE/SVG+XML; charset=utf-8",
+            "image/png\" onerror=\"alert(1)",
+            "image/tiff",
+            "text/html",
+            "",
+        ] {
+            assert!(!mk(unsafe_or_bad, Some("cid-1")).is_inline_image(), "{unsafe_or_bad}");
+        }
     }
 }
 

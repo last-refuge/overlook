@@ -415,16 +415,35 @@ fn linkified_nodes(text: &str, original: &Handle) -> Vec<Handle> {
 
 /// Position and length of the first bare URL in `s`.
 pub fn find_url(s: &str) -> Option<(usize, usize)> {
+    const NEEDLES: [&str; 3] = ["https://", "http://", "www."];
     let mut search_from = 0;
+    // Per-needle cache across `search_from` advances when an earlier match failed
+    // URL validation: `Some(Some(pos))` is the next valid-boundary match at/after
+    // `search_from`; `Some(None)` means no valid-boundary match exists in `s[search_from..]`.
+    let mut cached: [Option<Option<usize>>; 3] = [None; 3];
     while search_from < s.len() {
         let mut best: Option<(usize, usize)> = None;
-        for needle in ["https://", "http://", "www."] {
-            let mut offset = search_from;
-            while let Some(rel) = s[offset..].find(needle) {
-                let i = offset + rel;
-                if best.is_some_and(|(b, _)| i >= b) {
-                    break;
+        for (idx, needle) in NEEDLES.iter().enumerate() {
+            if let Some(cached_pos) = cached[idx] {
+                match cached_pos {
+                    None => continue,
+                    Some(pos) if pos >= search_from => {
+                        if best.is_none_or(|(b, _)| pos < b) {
+                            best = Some((pos, needle.len()));
+                        }
+                        continue;
+                    }
+                    Some(_) => {}
                 }
+            }
+            let limit = best.map_or(s.len(), |(b, _)| b);
+            let mut offset = search_from;
+            let mut found = None;
+            while offset < limit {
+                let Some(rel) = s[offset..limit].find(needle) else {
+                    break;
+                };
+                let i = offset + rel;
                 // A word boundary before it; "www." must not be part of a longer token.
                 let boundary = i == 0
                     || !s[..i]
@@ -432,10 +451,16 @@ pub fn find_url(s: &str) -> Option<(usize, usize)> {
                         .next_back()
                         .is_some_and(|c| c.is_alphanumeric() || c == '/' || c == '.' || c == '@');
                 if boundary {
+                    found = Some(i);
                     best = Some((i, needle.len()));
                     break;
                 }
                 offset = i + needle.len();
+            }
+            if let Some(pos) = found {
+                cached[idx] = Some(Some(pos));
+            } else if best.is_none() {
+                cached[idx] = Some(None);
             }
         }
         let (start, needle_len) = best?;
@@ -800,6 +825,13 @@ mod tests {
         );
         let many_parens = format!("https://example.org/a{}", ")".repeat(2000));
         assert_eq!(find_url(&many_parens), Some((0, 21)));
+        // Repeated non-URL prefixes must stay linear and still find a trailing valid URL.
+        let repeated_https = format!("{}https://good.example/ok", "https://x ".repeat(5000));
+        assert_eq!(find_url(&repeated_https), Some((50_000, 23)));
+        let repeated_www = format!("{}www.good.example", "www. ".repeat(5000));
+        assert_eq!(find_url(&repeated_www), Some((25_000, 16)));
+        let repeated_bad_boundary = "foohttps://".repeat(5000);
+        assert_eq!(find_url(&repeated_bad_boundary), None);
     }
 
     #[test]

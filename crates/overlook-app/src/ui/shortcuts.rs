@@ -93,6 +93,7 @@ fn make_key_binding(action: ShortcutAction, key: &str, ctx: &'static str) -> Key
         ShortcutAction::SwitchToMail => KeyBinding::new(key, SwitchToMail, context),
         ShortcutAction::SwitchToCalendar => KeyBinding::new(key, SwitchToCalendar, context),
         ShortcutAction::SwitchToContacts => KeyBinding::new(key, SwitchToContacts, context),
+        ShortcutAction::ToggleSidebar => KeyBinding::new(key, ToggleSidebar, context),
         ShortcutAction::OpenSettings => KeyBinding::new(key, OpenSettings, context),
         ShortcutAction::Quit => KeyBinding::new(key, QuitOverlook, context),
         ShortcutAction::NewEvent => KeyBinding::new(key, NewEventAction, context),
@@ -134,10 +135,8 @@ fn push_binding(out: &mut Vec<ResolvedBinding>, key: &str, ctx: &'static str, bi
     }
 }
 
-pub(crate) fn build_keybindings(prefs: &ShortcutPrefs) -> Vec<ResolvedBinding> {
-    let mut out: Vec<ResolvedBinding> = Vec::with_capacity(80);
-
-    // 1. Fixed non-customizable bindings.
+fn fixed_keybindings() -> Vec<ResolvedBinding> {
+    let mut out = Vec::with_capacity(16);
     push_binding(&mut out, "escape", WINDOW_CONTEXT, KeyBinding::new("escape", Escape, Some(WINDOW_CONTEXT)));
     push_binding(&mut out, "ctrl-b", WINDOW_CONTEXT, KeyBinding::new("ctrl-b", FormatBold, Some(WINDOW_CONTEXT)));
     push_binding(&mut out, "ctrl-i", WINDOW_CONTEXT, KeyBinding::new("ctrl-i", FormatItalic, Some(WINDOW_CONTEXT)));
@@ -152,6 +151,13 @@ pub(crate) fn build_keybindings(prefs: &ShortcutPrefs) -> Vec<ResolvedBinding> {
     push_binding(&mut out, "up", CALENDAR_CONTEXT, KeyBinding::new("up", CalendarSelectPrevious, Some(CALENDAR_CONTEXT)));
     push_binding(&mut out, "ctrl-f", SETTINGS_CONTEXT, KeyBinding::new("ctrl-f", FocusSettingsSearch, Some(SETTINGS_CONTEXT)));
     push_binding(&mut out, "f3", SETTINGS_CONTEXT, KeyBinding::new("f3", FocusSettingsSearch, Some(SETTINGS_CONTEXT)));
+    out
+}
+
+pub(crate) fn build_keybindings(prefs: &ShortcutPrefs) -> Vec<ResolvedBinding> {
+    // 1. Fixed non-customizable bindings (reserved in `overlook_core::shortcuts::FIXED_SHORTCUTS`).
+    let mut out = fixed_keybindings();
+    out.reserve(80);
 
     // 2. Non-conflicting secondary aliases (bound BEFORE primaries so menus show the primary key).
     let mut secondary_palette_uses_ctrl_shift_p = false;
@@ -333,10 +339,18 @@ impl MailWindow {
         if self.prefs.shortcuts.preset == preset {
             return;
         }
-        self.prefs.shortcuts.set_preset(preset);
+        let reset = self.prefs.shortcuts.set_preset(preset);
         if let Some(state) = self.settings.as_mut() {
             state.keyboard.recording = None;
-            state.keyboard.error = None;
+            // Say which custom shortcuts the new preset took back, on the first one's row.
+            state.keyboard.error = reset.first().map(|(action, key)| {
+                let mut message = format!("{} uses {} itself, so this is back to the preset's key.", preset.label(), format_keystroke(key));
+                if reset.len() > 1 {
+                    let others: Vec<&str> = reset[1..].iter().map(|(a, _)| a.label()).collect();
+                    message.push_str(&format!(" So are {}.", others.join(", ")));
+                }
+                (*action, message)
+            });
         }
         self.save_prefs(cx);
         cx.notify();
@@ -427,7 +441,7 @@ impl MailWindow {
             }
             Err(err) => {
                 let message = match err {
-                    ShortcutSetError::Invalid(e) => e.to_string(),
+                    ShortcutSetError::Invalid(_) | ShortcutSetError::Fixed { .. } => err.to_string(),
                     ShortcutSetError::Conflict {
                         keystroke,
                         conflicts_with,
@@ -752,6 +766,31 @@ mod tests {
     use super::*;
     use gpui_kit::{KeyContext, Keymap, Keystroke, Modifiers};
     use std::prelude::v1::test;
+
+    #[test]
+    fn keys_reserved_in_core_are_the_fixed_bindings() {
+        let fixed = fixed_keybindings();
+        for &(key, ctx, _) in overlook_core::shortcuts::FIXED_SHORTCUTS {
+            assert!(
+                fixed.iter().any(|b| b.keystroke == key && b.context == gpui_context(ctx)),
+                "{key:?} is reserved in {ctx:?} but not bound there"
+            );
+        }
+        for b in &fixed {
+            let in_core = overlook_core::shortcuts::FIXED_SHORTCUTS
+                .iter()
+                .any(|&(key, ctx, _)| b.keystroke == key && b.context == gpui_context(ctx));
+            let is_escape = b.keystroke == "escape" && b.context == WINDOW_CONTEXT;
+            let is_settings_search =
+                b.context == SETTINGS_CONTEXT && matches!(b.keystroke.as_str(), "ctrl-f" | "f3");
+            assert!(
+                in_core || is_escape || is_settings_search,
+                "fixed binding {:?} in {} must be listed in overlook_core::shortcuts::FIXED_SHORTCUTS",
+                b.keystroke,
+                b.context
+            );
+        }
+    }
 
     #[test]
     fn every_preset_binding_parses_in_gpui_and_single_key_mail_commands_stay_in_message_list() {

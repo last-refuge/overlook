@@ -1,3 +1,4 @@
+mod paint;
 mod resources;
 mod text;
 mod worker;
@@ -11,7 +12,7 @@ use std::{
     thread,
 };
 
-use crate::browser_engine::BrowserEvent;
+use crate::browser_engine::{BrowserEvent, TileKey};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MouseKind {
@@ -26,7 +27,8 @@ enum Command {
     EnableRemote,
     ResourcesLoaded,
     VisibleRange { top: u32, bottom: u32 },
-    ForgetTile { top: u32, revision: u64 },
+    VisibleColumns { left: u32, right: u32 },
+    ForgetTile { key: TileKey, revision: u64 },
     Mouse { kind: MouseKind, x: f64, y: f64, primary: bool, buttons: u32 },
     CopySelection,
     SelectAll,
@@ -91,8 +93,12 @@ impl BlitzHandle {
         self.send(Command::EnableRemote);
     }
 
-    pub fn forget_tile(&self, top: u32, revision: u64) {
-        self.send(Command::ForgetTile { top, revision });
+    pub fn forget_tile(&self, key: TileKey, revision: u64) {
+        self.send(Command::ForgetTile { key, revision });
+    }
+
+    pub fn visible_columns(&self, left: u32, right: u32) {
+        self.send(Command::VisibleColumns { left, right });
     }
 
     pub fn visible_range(&self, top: u32, bottom: u32) {

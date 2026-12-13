@@ -17,16 +17,23 @@ pub const FUTURE_DAYS: i32 = 366;
 
 pub struct GoogleCalendarProvider {
     client: Arc<GmailClient>,
+    calendar_base: String,
 }
 
 impl GoogleCalendarProvider {
     pub fn new(client: Arc<GmailClient>) -> Self {
-        Self { client }
+        Self { client, calendar_base: CALENDAR_BASE.to_owned() }
     }
 
-    fn events_url(calendar: &Calendar, suffix: &str) -> String {
+    #[cfg(test)]
+    pub(crate) fn with_calendar_base(mut self, base: String) -> Self {
+        self.calendar_base = base;
+        self
+    }
+
+    fn events_url(&self, calendar: &Calendar, suffix: &str) -> String {
         let cal_id = calendar.provider_id.as_ref().map(|p| p.0.as_str()).unwrap_or("primary");
-        format!("{CALENDAR_BASE}/calendars/{}/events{suffix}", url_encode(cal_id))
+        format!("{}/calendars/{}/events{suffix}", self.calendar_base, url_encode(cal_id))
     }
 }
 
@@ -231,19 +238,14 @@ fn event_to_json_in_zone(event: &Event, zone: &tz::TimeZone) -> Value {
         "summary": event.summary,
         "start": when(event.start),
         "end": when(event.end),
+        "description": event.description.as_deref().unwrap_or(""),
+        "location": event.location.as_deref().unwrap_or(""),
+        "attendees": event.attendees.iter().map(attendee_to_json).collect::<Vec<_>>(),
+        "reminders": match &event.reminders {
+            Some(r) => json!({ "useDefault": false, "overrides": r.iter().map(|m| json!({"method": "popup", "minutes": m})).collect::<Vec<_>>() }),
+            None => json!({ "useDefault": true }),
+        },
     });
-    if let Some(d) = &event.description {
-        body["description"] = Value::String(d.clone());
-    }
-    if let Some(l) = &event.location {
-        body["location"] = Value::String(l.clone());
-    }
-    if !event.attendees.is_empty() {
-        body["attendees"] = Value::Array(event.attendees.iter().map(attendee_to_json).collect());
-    }
-    if let Some(r) = &event.reminders {
-        body["reminders"] = json!({ "useDefault": false, "overrides": r.iter().map(|m| json!({"method": "popup", "minutes": m})).collect::<Vec<_>>() });
-    }
     if event.wants_conference && event.conference_url.is_none() {
         body["conferenceData"] = json!({ "createRequest": { "requestId": format!("ovl-{}", event.id.0.replace([':', '/', '@', '.'], "-")), "conferenceSolutionKey": { "type": "hangoutsMeet" } } });
     }
@@ -253,7 +255,18 @@ fn event_to_json_in_zone(event: &Event, zone: &tz::TimeZone) -> Value {
 /// Recurrence lines with every RRULE ended at `until` (COUNT dropped, since it no longer
 /// adds up). EXDATE/RDATE lines are kept.
 pub fn recurrence_until(recurrence: &[String], until: Timestamp) -> Vec<String> {
-    let stamp = tz::utc_basic(until);
+    recurrence_until_in_zone(recurrence, until, false, &tz::current_zone())
+}
+
+/// Same as [`recurrence_until`], formatting `UNTIL` as `YYYYMMDD` (`VALUE=DATE`,
+/// RFC 5545 §3.3.10) when `all_day` is true, or `YYYYMMDDTHHMMSSZ` otherwise.
+pub fn recurrence_until_in_zone(recurrence: &[String], until: Timestamp, all_day: bool, zone: &tz::TimeZone) -> Vec<String> {
+    let stamp = if all_day {
+        let d = tz::in_zone(until, zone).date();
+        format!("{:04}{:02}{:02}", d.year(), d.month(), d.day())
+    } else {
+        tz::utc_basic(until)
+    };
     recurrence
         .iter()
         .map(|line| {
@@ -305,7 +318,7 @@ impl CalendarProvider for GoogleCalendarProvider {
     fn list_calendars(&self, account: &Account) -> BoxFuture<'_, Result<Vec<Calendar>, ProviderError>> {
         let account = account.clone();
         Box::pin(async move {
-            let v = self.client.get_url(&format!("{CALENDAR_BASE}/users/me/calendarList?maxResults=250"))?;
+            let v = self.client.get_url(&format!("{}/users/me/calendarList?maxResults=250", self.calendar_base))?;
             let mut calendars: Vec<Calendar> = v
                 .get("items")
                 .and_then(|i| i.as_array())
@@ -344,7 +357,7 @@ impl CalendarProvider for GoogleCalendarProvider {
                         }
                     }
                 }
-                let url = Self::events_url(&calendar, &GmailClient::query_string(&query));
+                let url = self.events_url(&calendar, &GmailClient::query_string(&query));
                 let v = match self.client.get_url(&url) {
                     Ok(v) => v,
                     Err(ApiError::Gone) => return Err(ProviderError::CheckpointExpired),
@@ -387,7 +400,7 @@ impl CalendarProvider for GoogleCalendarProvider {
                 }
             }
             let body = json!({ "attendees": event.attendees.iter().map(attendee_to_json).collect::<Vec<_>>() });
-            let url = Self::events_url(&calendar, &format!("/{}?sendUpdates=all", url_encode(&pid.0)));
+            let url = self.events_url(&calendar, &format!("/{}?sendUpdates=all", url_encode(&pid.0)));
             self.client.patch_url(&url, &body)?;
             Ok(())
         })
@@ -407,13 +420,13 @@ impl CalendarProvider for GoogleCalendarProvider {
             if let Some(pid) = &event.provider_id {
                 body["id"] = Value::String(pid.0.clone());
             }
-            let url = Self::events_url(&calendar, "?sendUpdates=all&conferenceDataVersion=1");
+            let url = self.events_url(&calendar, "?sendUpdates=all&conferenceDataVersion=1");
             let v = match self.client.post_url(&url, &body) {
                 Ok(v) => v,
                 // Already created by an earlier attempt: fetch it instead of duplicating.
                 Err(ApiError::Client(409, _)) => {
                     let pid = event.provider_id.as_ref().map(|p| p.0.clone()).unwrap_or_default();
-                    self.client.get_url(&Self::events_url(&calendar, &format!("/{}", url_encode(&pid))))?
+                    self.client.get_url(&self.events_url(&calendar, &format!("/{}", url_encode(&pid))))?
                 }
                 Err(e) => return Err(e.into()),
             };
@@ -429,7 +442,7 @@ impl CalendarProvider for GoogleCalendarProvider {
         let calendar = calendar.clone();
         let pid = provider_id.clone();
         Box::pin(async move {
-            let url = Self::events_url(&calendar, &format!("/{}?sendUpdates=all", url_encode(&pid.0)));
+            let url = self.events_url(&calendar, &format!("/{}?sendUpdates=all", url_encode(&pid.0)));
             match self.client.delete_url(&url) {
                 Ok(_) | Err(ApiError::NotFound) | Err(ApiError::Gone) => Ok(()),
                 Err(e) => Err(e.into()),
@@ -450,11 +463,11 @@ impl CalendarProvider for GoogleCalendarProvider {
         Box::pin(async move {
             let Some(master_id) = master_id else {
                 let Some(pid) = event.provider_id.clone() else { return Err(ProviderError::Rejected("event has no Google id".into())) };
-                let url = Self::events_url(&calendar, &format!("/{}?sendUpdates=all&conferenceDataVersion=1", url_encode(&pid.0)));
+                let url = self.events_url(&calendar, &format!("/{}?sendUpdates=all&conferenceDataVersion=1", url_encode(&pid.0)));
                 let v = self.client.patch_url(&url, &event_to_json_in_zone(&event, &zone))?;
                 return event_from_json_in_zone(&account, &calendar, &v, &zone).ok_or_else(|| ProviderError::Rejected("Google returned an unreadable event".into()));
             };
-            let master_url = Self::events_url(&calendar, &format!("/{}", url_encode(&master_id)));
+            let master_url = self.events_url(&calendar, &format!("/{}", url_encode(&master_id)));
             let master = self.client.get_url(&master_url)?;
             let recurrence: Vec<String> = master.get("recurrence").and_then(|r| r.as_array()).map(|a| a.iter().filter_map(|l| l.as_str().map(str::to_owned)).collect()).unwrap_or_default();
             // Texts and settings come from the edited occurrence; times keep the series'
@@ -464,24 +477,56 @@ impl CalendarProvider for GoogleCalendarProvider {
             let mut body = event_to_json_in_zone(&event, &zone);
             match scope {
                 RecurrenceScope::All => {
-                    let (master_start, _) = parse_when_in_zone(master.get("start"), &zone).unwrap_or((event.start, event.all_day));
-                    let start = master_start + delta;
-                    let shifted = Event { start, end: start + duration, ..event.clone() };
-                    let when = event_to_json_in_zone(&shifted, &zone);
-                    body["start"] = when["start"].clone();
-                    body["end"] = when["end"].clone();
-                    let url = Self::events_url(&calendar, &format!("/{}?sendUpdates=all&conferenceDataVersion=1", url_encode(&master_id)));
+                    if event.all_day {
+                        use jiff::ToSpan;
+                        let orig_start = tz::in_zone(event.split_point(), &zone).date();
+                        let new_start = tz::in_zone(event.start, &zone).date();
+                        let new_end = tz::in_zone(event.end, &zone).date();
+                        let day_shift = orig_start.until(new_start).map(|s| s.get_days()).unwrap_or(0);
+                        let day_span = new_start.until(new_end).map(|s| s.get_days()).unwrap_or(1).max(1);
+                        let master_start_date = master
+                            .get("start")
+                            .and_then(|s| s.get("date"))
+                            .and_then(|d| d.as_str())
+                            .and_then(tz::parse_date)
+                            .unwrap_or_else(|| {
+                                let (ms, _) = parse_when_in_zone(master.get("start"), &zone).unwrap_or((event.start, true));
+                                tz::in_zone(ms, &zone).date()
+                            });
+                        let shifted_start = master_start_date.checked_add(day_shift.days()).unwrap_or(master_start_date);
+                        let shifted_end = shifted_start.checked_add(day_span.days()).unwrap_or(shifted_start);
+                        body["start"] = json!({ "date": shifted_start.to_string() });
+                        body["end"] = json!({ "date": shifted_end.to_string() });
+                    } else {
+                        let (master_start, _) = parse_when_in_zone(master.get("start"), &zone).unwrap_or((event.start, event.all_day));
+                        let start = master_start + delta;
+                        let shifted = Event { start, end: start + duration, ..event.clone() };
+                        let when = event_to_json_in_zone(&shifted, &zone);
+                        body["start"] = when["start"].clone();
+                        body["end"] = when["end"].clone();
+                    }
+                    let url = self.events_url(&calendar, &format!("/{}?sendUpdates=all&conferenceDataVersion=1", url_encode(&master_id)));
                     self.client.patch_url(&url, &body)?;
                 }
                 RecurrenceScope::Following => {
-                    // End the old series just before this occurrence, then start a new one here.
-                    let until = recurrence_until(&recurrence, event.split_point() - 1_000);
-                    let url = Self::events_url(&calendar, &format!("/{}?sendUpdates=all", url_encode(&master_id)));
-                    self.client.patch_url(&url, &json!({ "recurrence": until }))?;
+                    // Create the new series first so a POST failure never truncates the old master.
                     body["recurrence"] = json!(recurrence_for_split(&recurrence));
-                    body.as_object_mut().map(|o| o.remove("id"));
-                    let url = Self::events_url(&calendar, "?sendUpdates=all&conferenceDataVersion=1");
-                    self.client.post_url(&url, &body)?;
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("id");
+                    }
+                    let create_url = self.events_url(&calendar, "?sendUpdates=all&conferenceDataVersion=1");
+                    let created = self.client.post_url(&create_url, &body)?;
+
+                    let master_all_day = master.get("start").and_then(|s| s.get("date")).is_some();
+                    let until = recurrence_until_in_zone(&recurrence, event.split_point() - 1_000, master_all_day, &zone);
+                    let patch_url = self.events_url(&calendar, &format!("/{}?sendUpdates=all", url_encode(&master_id)));
+                    if let Err(err) = self.client.patch_url(&patch_url, &json!({ "recurrence": until })) {
+                        if let Some(created_id) = created.get("id").and_then(|v| v.as_str()) {
+                            let rollback_url = self.events_url(&calendar, &format!("/{}?sendUpdates=none", url_encode(created_id)));
+                            let _ = self.client.delete_url(&rollback_url);
+                        }
+                        return Err(err.into());
+                    }
                 }
                 RecurrenceScope::This => unreachable!(),
             }
@@ -508,19 +553,21 @@ impl CalendarProvider for GoogleCalendarProvider {
         Box::pin(async move {
             match scope {
                 RecurrenceScope::All => {
-                    let url = Self::events_url(&calendar, &format!("/{}?sendUpdates=all", url_encode(&master_id)));
+                    let url = self.events_url(&calendar, &format!("/{}?sendUpdates=all", url_encode(&master_id)));
                     match self.client.delete_url(&url) {
                         Ok(_) | Err(ApiError::NotFound) | Err(ApiError::Gone) => Ok(()),
                         Err(e) => Err(e.into()),
                     }
                 }
                 RecurrenceScope::Following => {
-                    let master_url = Self::events_url(&calendar, &format!("/{}", url_encode(&master_id)));
+                    let master_url = self.events_url(&calendar, &format!("/{}", url_encode(&master_id)));
                     let master = self.client.get_url(&master_url)?;
                     let recurrence: Vec<String> = master.get("recurrence").and_then(|r| r.as_array()).map(|a| a.iter().filter_map(|l| l.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+                    let master_all_day = master.get("start").and_then(|s| s.get("date")).is_some();
                     let split = split_at.unwrap_or(overlook_core::time::now());
-                    let url = Self::events_url(&calendar, &format!("/{}?sendUpdates=all", url_encode(&master_id)));
-                    self.client.patch_url(&url, &json!({ "recurrence": recurrence_until(&recurrence, split - 1_000) }))?;
+                    let url = self.events_url(&calendar, &format!("/{}?sendUpdates=all", url_encode(&master_id)));
+                    let until = recurrence_until_in_zone(&recurrence, split - 1_000, master_all_day, &tz::current_zone());
+                    self.client.patch_url(&url, &json!({ "recurrence": until }))?;
                     Ok(())
                 }
                 RecurrenceScope::This => unreachable!(),
@@ -539,7 +586,7 @@ impl CalendarProvider for GoogleCalendarProvider {
                 "timeMax": tz::to_rfc3339(end),
                 "items": emails.iter().map(|e| json!({ "id": e })).collect::<Vec<_>>(),
             });
-            let v = self.client.post_url(&format!("{CALENDAR_BASE}/freeBusy"), &body)?;
+            let v = self.client.post_url(&format!("{}/freeBusy", self.calendar_base), &body)?;
             Ok(emails
                 .into_iter()
                 .map(|e| {
@@ -631,5 +678,262 @@ mod tests {
         let returned = event_from_json_in_zone(&account(), &calendar, &response, &tokyo).unwrap();
         assert_eq!(returned.start, saved.start);
         assert_eq!(returned.original_start, saved.original_start);
+    }
+
+    #[test]
+    fn event_to_json_emits_explicit_cleared_fields_and_until_respects_all_day() {
+        let e = Event {
+            id: EventId::from("c:1"),
+            account_id: AccountId::from("a"),
+            calendar_id: CalendarId::from("c"),
+            provider_id: Some(ProviderId("ev1".into())),
+            ical_uid: None,
+            summary: "Cleared".into(),
+            description: None,
+            location: None,
+            start: 1_792_000_000_000,
+            end: 1_792_003_600_000,
+            all_day: false,
+            status: EventStatus::Confirmed,
+            organizer: None,
+            attendees: vec![],
+            html_link: None,
+            conference_url: None,
+            recurring_event_id: None,
+            updated: 0,
+            event_type: None,
+            color: None,
+            reminders: None,
+            original_start: None,
+            wants_conference: false,
+            pending: false,
+        };
+        let body = event_to_json(&e);
+        assert_eq!(body["description"], "");
+        assert_eq!(body["location"], "");
+        assert_eq!(body["attendees"], json!([]));
+        assert_eq!(body["reminders"], json!({ "useDefault": true }));
+
+        let phoenix = tz::TimeZone::get("America/Phoenix").unwrap();
+        let split = tz::local_datetime_in(tz::parse_date("2026-10-20").unwrap(), jiff::civil::Time::midnight(), &phoenix).unwrap();
+        let all_day_until = recurrence_until_in_zone(&["RRULE:FREQ=WEEKLY;COUNT=5".into()], split - 1_000, true, &phoenix);
+        assert_eq!(all_day_until, vec!["RRULE:FREQ=WEEKLY;UNTIL=20261019".to_string()]);
+        let timed_until = recurrence_until_in_zone(&["RRULE:FREQ=WEEKLY;COUNT=5".into()], split - 1_000, false, &phoenix);
+        assert!(timed_until[0].ends_with('Z') && timed_until[0].contains('T'), "{}", timed_until[0]);
+    }
+
+    fn poll_ready<F: std::future::Future>(f: F) -> F::Output {
+        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+        const VTABLE: RawWakerVTable = RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        let mut f = std::pin::pin!(f);
+        match f.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("expected synchronous mock future to resolve immediately"),
+        }
+    }
+
+    fn serve_requests(
+        responses: Vec<(u16, Value)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, String, Value)>>>, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rec_clone = recorded.clone();
+        let handle = std::thread::spawn(move || {
+            for (status, resp_body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let path = parts.next().unwrap_or("").to_owned();
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut buf = vec![0u8; length];
+                if length > 0 {
+                    reader.read_exact(&mut buf).unwrap();
+                }
+                let body_val = serde_json::from_slice::<Value>(&buf).unwrap_or(Value::Null);
+                rec_clone.lock().unwrap().push((method, path, body_val));
+                let body_str = serde_json::to_string(&resp_body).unwrap();
+                let reason = if status < 300 { "OK" } else { "Error" };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                    body_str.len()
+                )
+                .unwrap();
+            }
+        });
+        (endpoint, recorded, handle)
+    }
+
+    #[test]
+    fn update_event_scoped_all_day_across_dst_spring_forward_moves_master_date() {
+        let ny = tz::TimeZone::get("America/New_York").unwrap();
+        let acct = account();
+        let cal = calendar_from_json(&acct.id, &json!({"id":"primary","summary":"Test"}), 0).unwrap();
+        // Master starts 2026-03-01 (EST); occurrence on 2026-03-08 (23h spring-forward day) moves to 2026-03-09.
+        let orig_start = tz::local_datetime_in(tz::parse_date("2026-03-08").unwrap(), jiff::civil::Time::midnight(), &ny).unwrap();
+        let new_start = tz::local_datetime_in(tz::parse_date("2026-03-09").unwrap(), jiff::civil::Time::midnight(), &ny).unwrap();
+        let new_end = tz::local_datetime_in(tz::parse_date("2026-03-10").unwrap(), jiff::civil::Time::midnight(), &ny).unwrap();
+        assert_eq!(new_start - orig_start, 23 * 3_600_000, "23-hour DST spring-forward day");
+
+        let event = Event {
+            id: local_event_id(&cal.id, "master_20260308"),
+            account_id: acct.id.clone(),
+            calendar_id: cal.id.clone(),
+            provider_id: Some(ProviderId("master_20260308".into())),
+            ical_uid: None,
+            summary: "All-day DST".into(),
+            description: None,
+            location: None,
+            start: new_start,
+            end: new_end,
+            all_day: true,
+            status: EventStatus::Confirmed,
+            organizer: None,
+            attendees: vec![],
+            html_link: None,
+            conference_url: None,
+            recurring_event_id: Some("master".into()),
+            updated: 0,
+            event_type: None,
+            color: None,
+            reminders: None,
+            original_start: Some(orig_start),
+            wants_conference: false,
+            pending: true,
+        };
+
+        let master_json = json!({
+            "id": "master",
+            "start": { "date": "2026-03-01" },
+            "end": { "date": "2026-03-02" },
+            "recurrence": ["RRULE:FREQ=WEEKLY"]
+        });
+        let (endpoint, recorded, handle) = serve_requests(vec![(200, master_json), (200, json!({"id": "master"}))]);
+        let now = overlook_core::time::now();
+        let client = Arc::new(
+            GmailClient::new(
+                super::super::oauth::ClientConfig { client_id: "synthetic".into(), client_secret: None },
+                super::super::oauth::OAuthTokens { access_token: "tok".into(), refresh_token: None, expires_at: now + 3_600_000, scope: None, signed_in_at: now },
+                Box::new(|_| {}),
+            )
+            .with_test_endpoint(endpoint.clone()),
+        );
+        let provider = GoogleCalendarProvider::new(client).with_calendar_base(endpoint);
+        poll_ready(provider.update_event_scoped_in_zone(&acct, &cal, &event, RecurrenceScope::All, &ny)).unwrap();
+        handle.join().unwrap();
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].0, "GET");
+        assert_eq!(reqs[1].0, "PATCH");
+        assert_eq!(reqs[1].2["start"]["date"], "2026-03-02");
+        assert_eq!(reqs[1].2["end"]["date"], "2026-03-03");
+        assert_eq!(reqs[1].2["description"], "");
+        assert_eq!(reqs[1].2["location"], "");
+        assert_eq!(reqs[1].2["attendees"], json!([]));
+        assert_eq!(reqs[1].2["reminders"], json!({ "useDefault": true }));
+    }
+
+    #[test]
+    fn update_event_scoped_following_posts_before_patching_and_leaves_master_intact_on_post_error() {
+        let ny = tz::TimeZone::get("America/New_York").unwrap();
+        let acct = account();
+        let cal = calendar_from_json(&acct.id, &json!({"id":"primary","summary":"Test"}), 0).unwrap();
+        let split_start = tz::local_datetime_in(tz::parse_date("2026-10-20").unwrap(), jiff::civil::Time::midnight(), &ny).unwrap();
+        let split_end = tz::local_datetime_in(tz::parse_date("2026-10-21").unwrap(), jiff::civil::Time::midnight(), &ny).unwrap();
+        let event = Event {
+            id: local_event_id(&cal.id, "master_20261020"),
+            account_id: acct.id.clone(),
+            calendar_id: cal.id.clone(),
+            provider_id: Some(ProviderId("master_20261020".into())),
+            ical_uid: None,
+            summary: "All-day Split".into(),
+            description: Some("Updated".into()),
+            location: None,
+            start: split_start,
+            end: split_end,
+            all_day: true,
+            status: EventStatus::Confirmed,
+            organizer: None,
+            attendees: vec![],
+            html_link: None,
+            conference_url: None,
+            recurring_event_id: Some("master".into()),
+            updated: 0,
+            event_type: None,
+            color: None,
+            reminders: None,
+            original_start: Some(split_start),
+            wants_conference: false,
+            pending: true,
+        };
+        let master_json = json!({
+            "id": "master",
+            "start": { "date": "2026-10-13" },
+            "end": { "date": "2026-10-14" },
+            "recurrence": ["RRULE:FREQ=WEEKLY;COUNT=10"]
+        });
+
+        // Case 1: POST fails -> master is never PATCHed.
+        let (endpoint, recorded, handle) = serve_requests(vec![
+            (200, master_json.clone()),
+            (500, json!({"error":{"message":"backend failure"}})),
+        ]);
+        let now = overlook_core::time::now();
+        let client = Arc::new(
+            GmailClient::new(
+                super::super::oauth::ClientConfig { client_id: "synthetic".into(), client_secret: None },
+                super::super::oauth::OAuthTokens { access_token: "tok".into(), refresh_token: None, expires_at: now + 3_600_000, scope: None, signed_in_at: now },
+                Box::new(|_| {}),
+            )
+            .with_test_endpoint(endpoint.clone()),
+        );
+        let provider = GoogleCalendarProvider::new(client).with_calendar_base(endpoint);
+        assert!(poll_ready(provider.update_event_scoped_in_zone(&acct, &cal, &event, RecurrenceScope::Following, &ny)).is_err());
+        handle.join().unwrap();
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["GET", "POST"]);
+
+        // Case 2: POST succeeds -> PATCH truncates master afterwards with DATE UNTIL.
+        let (endpoint, recorded, handle) = serve_requests(vec![
+            (200, master_json),
+            (200, json!({"id": "new_master"})),
+            (200, json!({"id": "master"})),
+        ]);
+        let client = Arc::new(
+            GmailClient::new(
+                super::super::oauth::ClientConfig { client_id: "synthetic".into(), client_secret: None },
+                super::super::oauth::OAuthTokens { access_token: "tok".into(), refresh_token: None, expires_at: now + 3_600_000, scope: None, signed_in_at: now },
+                Box::new(|_| {}),
+            )
+            .with_test_endpoint(endpoint.clone()),
+        );
+        let provider = GoogleCalendarProvider::new(client).with_calendar_base(endpoint);
+        poll_ready(provider.update_event_scoped_in_zone(&acct, &cal, &event, RecurrenceScope::Following, &ny)).unwrap();
+        handle.join().unwrap();
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["GET", "POST", "PATCH"]);
+        assert_eq!(reqs[1].2["recurrence"], json!(["RRULE:FREQ=WEEKLY"]));
+        assert_eq!(reqs[2].2["recurrence"], json!(["RRULE:FREQ=WEEKLY;UNTIL=20261019"]));
     }
 }

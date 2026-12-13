@@ -247,6 +247,9 @@ impl MessageRef {
 
 // ------------------------------------------------------------------ provider
 
+/// RFC 7888 `LITERAL-` maximum non-synchronising literal length in bytes.
+pub const RFC7888_LITERAL_MINUS_MAX_BYTES: usize = 4096;
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Capabilities {
     pub special_use: bool,
@@ -260,8 +263,23 @@ pub struct Capabilities {
     pub idle: bool,
     /// `LITERAL+` / `LITERAL-`: non-synchronising literals, used for non-ASCII search words.
     pub literal_plus: bool,
+    /// `LITERAL-` advertised without `LITERAL+` (RFC 7888: non-synchronising literals capped at 4096 bytes).
+    pub literal_minus_only: bool,
     /// `LIST-STATUS` (RFC 5819): one `LIST` returns every folder's `STATUS` too.
     pub list_status: bool,
+}
+
+impl Capabilities {
+    /// Maximum byte length allowed for non-synchronising `{n+}` literals, or `None` if unsupported.
+    pub fn non_sync_literal_limit(&self) -> Option<usize> {
+        if !self.literal_plus {
+            None
+        } else if self.literal_minus_only {
+            Some(RFC7888_LITERAL_MINUS_MAX_BYTES)
+        } else {
+            Some(usize::MAX)
+        }
+    }
 }
 
 /// The folder a connection has open.
@@ -739,6 +757,8 @@ impl ImapProvider {
         }
         let mut session = connection::connect(&self.servers.incoming, &self.credential, self.timeout)?;
         let caps = session.capabilities().map_err(|e| map_error(&e))?;
+        let has_literal_plus = caps.has_str("LITERAL+");
+        let has_literal_minus = caps.has_str("LITERAL-");
         let mut capabilities = Capabilities {
             special_use: caps.has_str("SPECIAL-USE"),
             move_: caps.has_str("MOVE"),
@@ -746,7 +766,8 @@ impl ImapProvider {
             condstore: caps.has_str("CONDSTORE"),
             qresync: false,
             idle: caps.has_str("IDLE"),
-            literal_plus: caps.has_str("LITERAL+") || caps.has_str("LITERAL-"),
+            literal_plus: has_literal_plus || has_literal_minus,
+            literal_minus_only: !has_literal_plus && has_literal_minus,
             list_status: caps.has_str("LIST-STATUS"),
         };
         // QRESYNC must be enabled per connection (RFC 7162); a server that answers without
@@ -1253,12 +1274,15 @@ impl ImapProvider {
                 };
                 changes.deleted_provider_ids.extend(gone.iter().map(|uid| MessageRef::provider_id(&path, uidvalidity, *uid)));
                 known.retain(|u| !gone.contains(u));
-                // New mail: above the highest UID seen, newest first, bounded per cycle.
-                let new: BTreeSet<u32> = match &server_all {
-                    Some(all) => all.iter().rev().filter(|u| **u > cursor.highest_uid).take(limit).copied().collect(),
+                // New mail: above the highest UID seen, oldest-first bounded per cycle so
+                // bursts > limit never skip intermediate UIDs.
+                let all_new: BTreeSet<u32> = match &server_all {
+                    Some(all) => all.iter().filter(|u| **u > cursor.highest_uid).copied().collect(),
                     None if mailbox.uid_next.is_some_and(|next| next <= cursor.highest_uid.saturating_add(1)) => BTreeSet::new(),
-                    None => conn.uids_above(cursor.highest_uid)?.into_iter().rev().take(limit).collect(),
+                    None => conn.uids_above(cursor.highest_uid)?,
                 };
+                let more_new = all_new.len() > limit;
+                let new: BTreeSet<u32> = all_new.into_iter().take(limit).collect();
                 if !new.is_empty() {
                     let (rows, new_seen, new_flagged) = Self::fetch_headers(conn, account, &path, uidvalidity, &new)?;
                     changes.message_ids.extend(rows.iter().filter_map(|m| m.provider_id.clone()));
@@ -1317,11 +1341,16 @@ impl ImapProvider {
                         flagged = flagged.difference(&old).copied().chain(now_flagged).collect();
                     }
                 }
-                let top = match &server_all {
-                    Some(all) => all.iter().next_back().copied(),
-                    None => mailbox.uid_next.map(|n| n.saturating_sub(1)).or_else(|| new.iter().next_back().copied()),
-                };
-                cursor.highest_uid = cursor.highest_uid.max(top.unwrap_or(0));
+                if more_new {
+                    let fetched_top = new.iter().next_back().copied().unwrap_or(cursor.highest_uid);
+                    cursor.highest_uid = cursor.highest_uid.max(fetched_top);
+                } else {
+                    let top = match &server_all {
+                        Some(all) => all.iter().next_back().copied(),
+                        None => mailbox.uid_next.map(|n| n.saturating_sub(1)).or_else(|| new.iter().next_back().copied()),
+                    };
+                    cursor.highest_uid = cursor.highest_uid.max(top.unwrap_or(0));
+                }
                 cursor.highest_modseq = if conn.caps.condstore { server_modseq } else { 0 };
                 if verify {
                     if let Some(all) = &server_all {
@@ -1329,7 +1358,8 @@ impl ImapProvider {
                     }
                 }
                 cursor.set_flags(&known, &seen, &flagged);
-                cursor.uid_next = mailbox.uid_next.unwrap_or(0);
+                // Keep uid_next = 0 while more_new remains so folder_unchanged() never skips the catch-up cycle.
+                cursor.uid_next = if more_new { 0 } else { mailbox.uid_next.unwrap_or(0) };
                 cursor.exists = mailbox.exists;
             }
             debug!("imap: {} of {} folders unchanged, not opened", skipped, cp.folders.len());
@@ -1385,9 +1415,60 @@ impl ImapProvider {
         })
     }
 
+    fn search_folder_scope(query: &str) -> (bool, bool, bool, bool) {
+        use overlook_core::search::{parse_query, SearchFilter};
+        let parsed = parse_query(query);
+        let mut include_trash = false;
+        let mut include_spam = false;
+        let mut non_empty = 0usize;
+        let mut trash_branches = 0usize;
+        let mut spam_branches = 0usize;
+        for branch in &parsed.branches {
+            if branch.is_empty() {
+                continue;
+            }
+            non_empty += 1;
+            let mut has_trash = false;
+            let mut has_spam = false;
+            let mut has_other_in = false;
+            for pred in &branch.filters {
+                if pred.negated {
+                    continue;
+                }
+                if let SearchFilter::In { mailbox, .. } = &pred.filter {
+                    match mailbox.as_str() {
+                        "trash" => {
+                            include_trash = true;
+                            has_trash = true;
+                        }
+                        "spam" | "junk" => {
+                            include_spam = true;
+                            has_spam = true;
+                        }
+                        "anywhere" | "all" => {
+                            include_trash = true;
+                            include_spam = true;
+                            has_other_in = true;
+                        }
+                        _ => has_other_in = true,
+                    }
+                }
+            }
+            if has_trash && !has_spam && !has_other_in {
+                trash_branches += 1;
+            }
+            if has_spam && !has_trash && !has_other_in {
+                spam_branches += 1;
+            }
+        }
+        let only_trash = non_empty > 0 && trash_branches == non_empty;
+        let only_spam = non_empty > 0 && spam_branches == non_empty;
+        (include_trash, include_spam, only_trash, only_spam)
+    }
+
     /// `UID SEARCH` translating plain words and structured search filters folder by folder
-    /// (Inbox first, Spam and Trash skipped), newest UIDs first within a folder, up to
-    /// `limit` provider ids.
+    /// (Inbox first; Spam and Trash skipped unless targeted via `in:`), newest UIDs first
+    /// within a folder, up to `limit` provider ids.
     fn search_server(&self, account_email: &str, query: &str, limit: usize) -> Result<Vec<ProviderId>, ProviderError> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -1399,13 +1480,23 @@ impl ImapProvider {
                 let classified = folders::classify(&listed, self.servers.imap.as_ref());
                 conn.remember_folders(&classified);
             }
-            let criteria = structured_search_criteria(query, account_email, conn.caps.literal_plus, now_ms);
+            let criteria = structured_search_criteria_with_limit(
+                query,
+                account_email,
+                conn.caps.non_sync_literal_limit(),
+                now_ms,
+            );
             if criteria.is_empty() {
                 return Ok(Vec::new());
             }
+            let (include_trash, include_spam, only_trash, only_spam) = Self::search_folder_scope(query);
             let mut out: Vec<ProviderId> = Vec::new();
             let folders = conn.folders.clone();
-            for (path, _) in folders.iter().filter(|(_, kind)| !matches!(kind, LabelKind::Spam | LabelKind::Trash)) {
+            for (path, _) in folders.iter().filter(|(_, kind)| match kind {
+                LabelKind::Trash => include_trash && !only_spam,
+                LabelKind::Spam => include_spam && !only_trash,
+                _ => !only_trash && !only_spam,
+            }) {
                 let mailbox = match conn.examine(path) {
                     Ok(m) => m,
                     Err(ProviderError::Rejected(_)) => continue,
@@ -2110,9 +2201,11 @@ enum Destination {
 }
 
 /// A mailbox name as a quoted string (RFC 3501 `quoted`), for commands the `imap` crate
-/// passes through unquoted.
+/// passes through unquoted. Strips control characters (including `\r`, `\n`, `\0`) which
+/// RFC 3501 forbids inside `QUOTED-CHAR`.
 fn quote_mailbox(name: &str) -> String {
-    format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+    let clean: String = name.chars().filter(|c| !c.is_control()).collect();
+    format!("\"{}\"", clean.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// `SEARCH` criteria for `words`: `TEXT "<word>"` per word (all must match). Non-ASCII words
@@ -2126,6 +2219,21 @@ pub fn structured_search_criteria(
     literal_plus: bool,
     now_ms: overlook_core::time::Timestamp,
 ) -> String {
+    structured_search_criteria_with_limit(
+        query,
+        account_email,
+        literal_plus.then_some(usize::MAX),
+        now_ms,
+    )
+}
+
+pub fn structured_search_criteria_with_limit(
+    query: &str,
+    account_email: &str,
+    literal_limit: Option<usize>,
+    now_ms: overlook_core::time::Timestamp,
+) -> String {
+    use jiff::ToSpan;
     use overlook_core::search::{
         parse_query, resolve_date_range, resolve_relative_duration_ms, HasFilter, IsFilter, SearchFilter,
     };
@@ -2140,18 +2248,18 @@ pub fn structured_search_criteria(
             .map(|w| w.trim_matches('"').to_owned())
             .filter(|w| !w.is_empty())
             .collect();
-        return search_criteria(&words, literal_plus);
+        return search_criteria_with_limit(&words, literal_limit);
     }
 
     let mut non_ascii = false;
     let encode_str = |s: &str, non_ascii: &mut bool| -> Option<String> {
-        let clean = s.replace('\0', "");
+        let clean: String = s.chars().filter(|c| !c.is_control()).collect();
         if clean.is_empty() {
             return None;
         }
         if clean.is_ascii() {
             Some(quote_mailbox(&clean))
-        } else if literal_plus {
+        } else if literal_limit.is_some_and(|max| clean.len() <= max) {
             *non_ascii = true;
             Some(format!("{{{}+}}\r\n{}", clean.len(), clean))
         } else {
@@ -2165,15 +2273,19 @@ pub fn structured_search_criteria(
             pattern.to_owned()
         }
     };
-    let imap_date = |ts: overlook_core::time::Timestamp| -> String {
-        let d = overlook_core::tz::local_date(ts);
+    let format_imap_date = |d: jiff::civil::Date| -> String {
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
         let m = MONTHS[(d.month() as usize).saturating_sub(1).min(11)];
         format!("{:02}-{m}-{:04}", d.day(), d.year())
     };
+    let shift_date = |ts: overlook_core::time::Timestamp, days: i64| -> jiff::civil::Date {
+        let d = overlook_core::tz::local_date(ts);
+        d.checked_add(days.days()).unwrap_or(d)
+    };
 
+    let non_empty_branches = parsed.branches.iter().filter(|b| !b.is_empty()).count();
     let mut branch_exprs: Vec<String> = Vec::new();
     for branch in &parsed.branches {
         if branch.is_empty() {
@@ -2187,6 +2299,67 @@ pub fn structured_search_criteria(
             }
         }
         for pred in &branch.filters {
+            // Date filters handle negation directly so ±1 day timezone-skew padding always widens
+            // the IMAP superset rather than narrowing it under NOT (...).
+            let direct: Option<String> = match &pred.filter {
+                SearchFilter::After { raw } => resolve_date_range(raw, now_ms).map(|(s, _)| {
+                    if pred.negated {
+                        format!("BEFORE {}", format_imap_date(shift_date(s, 1)))
+                    } else {
+                        format!("SINCE {}", format_imap_date(shift_date(s, -1)))
+                    }
+                }),
+                SearchFilter::Before { raw } => resolve_date_range(raw, now_ms).map(|(s, _)| {
+                    if pred.negated {
+                        format!("SINCE {}", format_imap_date(shift_date(s, -1)))
+                    } else {
+                        format!("BEFORE {}", format_imap_date(shift_date(s, 1)))
+                    }
+                }),
+                SearchFilter::On { raw } => resolve_date_range(raw, now_ms).and_then(|(s, e)| {
+                    if pred.negated {
+                        let s_pad = shift_date(s, 1);
+                        let e_pad = shift_date(e, -1);
+                        (s_pad < e_pad).then(|| {
+                            format!(
+                                "OR (BEFORE {}) (SINCE {})",
+                                format_imap_date(s_pad),
+                                format_imap_date(e_pad)
+                            )
+                        })
+                    } else {
+                        Some(format!(
+                            "SINCE {} BEFORE {}",
+                            format_imap_date(shift_date(s, -1)),
+                            format_imap_date(shift_date(e, 1))
+                        ))
+                    }
+                }),
+                SearchFilter::NewerThan { raw } => resolve_relative_duration_ms(raw).map(|d| {
+                    let cutoff = now_ms.saturating_sub(d);
+                    if pred.negated {
+                        // !< cutoff -> < cutoff: +1 day for inclusive cutoff date, +1 day for timezone skew.
+                        format!("BEFORE {}", format_imap_date(shift_date(cutoff, 2)))
+                    } else {
+                        format!("SINCE {}", format_imap_date(shift_date(cutoff, -1)))
+                    }
+                }),
+                SearchFilter::OlderThan { raw } => resolve_relative_duration_ms(raw).map(|d| {
+                    let cutoff = now_ms.saturating_sub(d);
+                    if pred.negated {
+                        format!("SINCE {}", format_imap_date(shift_date(cutoff, -1)))
+                    } else {
+                        // IMAP BEFORE excludes the date itself: +1 day includes the cutoff date, +1 day pads timezone skew.
+                        format!("BEFORE {}", format_imap_date(shift_date(cutoff, 2)))
+                    }
+                }),
+                _ => None,
+            };
+            if let Some(d) = direct {
+                terms.push(d);
+                continue;
+            }
+
             let crit: Option<String> = match &pred.filter {
                 SearchFilter::From { raw, .. } => encode_str(&resolve_person(raw), &mut non_ascii).map(|v| format!("FROM {v}")),
                 SearchFilter::To { raw, .. } => encode_str(&resolve_person(raw), &mut non_ascii).map(|v| format!("TO {v}")),
@@ -2206,17 +2379,12 @@ pub fn structured_search_criteria(
                     IsFilter::Starred => Some("FLAGGED".to_owned()),
                     IsFilter::Important | IsFilter::Sent | IsFilter::Snoozed => None,
                 },
-                SearchFilter::In { .. } => None,
-                SearchFilter::After { raw } => resolve_date_range(raw, now_ms).map(|(s, _)| format!("SINCE {}", imap_date(s))),
-                SearchFilter::Before { raw } => resolve_date_range(raw, now_ms).map(|(s, _)| format!("BEFORE {}", imap_date(s))),
-                SearchFilter::On { raw } => resolve_date_range(raw, now_ms)
-                    .map(|(s, e)| format!("SINCE {} BEFORE {}", imap_date(s), imap_date(e))),
-                SearchFilter::NewerThan { raw } => {
-                    resolve_relative_duration_ms(raw).map(|d| format!("SINCE {}", imap_date(now_ms.saturating_sub(d))))
-                }
-                SearchFilter::OlderThan { raw } => {
-                    resolve_relative_duration_ms(raw).map(|d| format!("BEFORE {}", imap_date(now_ms.saturating_sub(d))))
-                }
+                SearchFilter::In { .. }
+                | SearchFilter::After { .. }
+                | SearchFilter::Before { .. }
+                | SearchFilter::On { .. }
+                | SearchFilter::NewerThan { .. }
+                | SearchFilter::OlderThan { .. } => None,
                 SearchFilter::Larger { bytes, .. } => Some(format!("LARGER {bytes}")),
                 SearchFilter::Smaller { bytes, .. } => Some(format!("SMALLER {bytes}")),
             };
@@ -2224,7 +2392,13 @@ pub fn structured_search_criteria(
                 terms.push(if pred.negated { format!("NOT ({c})") } else { c });
             }
         }
-        if !terms.is_empty() {
+        if terms.is_empty() {
+            // If any OR branch cannot be represented in IMAP, omit the whole OR query
+            // instead of dropping that branch and narrowing results.
+            if non_empty_branches > 1 {
+                return String::new();
+            }
+        } else {
             branch_exprs.push(terms.join(" "));
         }
     }
@@ -2246,14 +2420,22 @@ pub fn structured_search_criteria(
 }
 
 pub fn search_criteria(words: &[String], literal_plus: bool) -> String {
+    search_criteria_with_limit(words, literal_plus.then_some(usize::MAX))
+}
+
+pub fn search_criteria_with_limit(words: &[String], literal_limit: Option<usize>) -> String {
     let mut terms: Vec<String> = Vec::new();
     let mut non_ascii = false;
     for word in words {
-        if word.is_ascii() {
-            terms.push(format!("TEXT {}", quote_mailbox(word)));
-        } else if literal_plus {
+        let clean: String = word.chars().filter(|c| !c.is_control()).collect();
+        if clean.is_empty() {
+            continue;
+        }
+        if clean.is_ascii() {
+            terms.push(format!("TEXT {}", quote_mailbox(&clean)));
+        } else if literal_limit.is_some_and(|max| clean.len() <= max) {
             non_ascii = true;
-            terms.push(format!("TEXT {{{}+}}\r\n{}", word.len(), word));
+            terms.push(format!("TEXT {{{}+}}\r\n{}", clean.len(), clean));
         }
     }
     if terms.is_empty() {
@@ -2609,5 +2791,355 @@ mod unit {
         assert_eq!(expanded.len(), FETCH_CHUNK);
         assert_eq!(expanded[0], 1);
         assert_eq!(*expanded.last().unwrap(), FETCH_CHUNK as u32);
+    }
+
+    #[test]
+    fn quote_mailbox_and_search_criteria_strip_crlf_and_control_chars() {
+        let quoted = quote_mailbox("INBOX\r\nA999 LOGOUT\0\x07");
+        assert!(!quoted.contains('\r') && !quoted.contains('\n') && !quoted.contains('\0'));
+        assert_eq!(quoted, "\"INBOXA999 LOGOUT\"");
+
+        let now_ms = overlook_core::tz::parse_rfc3339("2026-12-04T15:00:00Z").unwrap();
+        for lit in [false, true] {
+            let inj = structured_search_criteria(
+                "from:\"alice\r\nA999 LOGOUT\0\"",
+                "jason@example.com",
+                lit,
+                now_ms,
+            );
+            assert!(!inj.contains('\r') && !inj.contains('\n') && !inj.contains('\0'), "{inj:?}");
+            assert_eq!(inj, "FROM \"aliceA999 LOGOUT\"");
+        }
+
+        // Non-ASCII literal also strips CR/LF/NUL inside the literal payload.
+        let non_ascii_inj = structured_search_criteria(
+            "from:\"café\r\nA999 LOGOUT\0\"",
+            "jason@example.com",
+            true,
+            now_ms,
+        );
+        assert_eq!(
+            non_ascii_inj,
+            "CHARSET UTF-8 FROM {16+}\r\ncaféA999 LOGOUT"
+        );
+
+        let plain = search_criteria(&["alice\r\nA999 LOGOUT".into(), "\r\n\0".into()], false);
+        assert!(!plain.contains('\r') && !plain.contains('\n') && !plain.contains('\0'));
+        assert_eq!(plain, "TEXT \"aliceA999 LOGOUT\"");
+
+        let plain_non_ascii = search_criteria(&["café\r\nA999".into()], true);
+        assert_eq!(plain_non_ascii, "CHARSET UTF-8 TEXT {9+}\r\ncaféA999");
+    }
+
+    #[test]
+    fn structured_search_criteria_pads_dates_fixes_older_than_and_avoids_narrowing_or() {
+        use jiff::ToSpan;
+        use overlook_core::tz;
+        let now_ms = tz::parse_rfc3339("2026-12-04T15:00:00Z").unwrap();
+        let fmt = |d: jiff::civil::Date| -> String {
+            const MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            let m = MONTHS[(d.month() as usize).saturating_sub(1).min(11)];
+            format!("{:02}-{m}-{:04}", d.day(), d.year())
+        };
+        let d_2026_12_01 = jiff::civil::date(2026, 12, 1);
+        // after:2026-12-01 -> SINCE (Dec 1 - 1d) = SINCE 30-Nov-2026
+        assert_eq!(
+            structured_search_criteria("after:2026-12-01", "j@e.com", false, now_ms),
+            "SINCE 30-Nov-2026"
+        );
+        // -after:2026-12-01 -> BEFORE (Dec 1 + 1d) = BEFORE 02-Dec-2026
+        assert_eq!(
+            structured_search_criteria("-after:2026-12-01", "j@e.com", false, now_ms),
+            "BEFORE 02-Dec-2026"
+        );
+        // before:2026-12-01 -> BEFORE 02-Dec-2026
+        assert_eq!(
+            structured_search_criteria("before:2026-12-01", "j@e.com", false, now_ms),
+            "BEFORE 02-Dec-2026"
+        );
+        // -before:2026-12-01 -> SINCE 30-Nov-2026
+        assert_eq!(
+            structured_search_criteria("-before:2026-12-01", "j@e.com", false, now_ms),
+            "SINCE 30-Nov-2026"
+        );
+        // on:2026-12-01 -> SINCE 30-Nov-2026 BEFORE 03-Dec-2026
+        assert_eq!(
+            structured_search_criteria("on:2026-12-01", "j@e.com", false, now_ms),
+            "SINCE 30-Nov-2026 BEFORE 03-Dec-2026"
+        );
+        // -on:2026-12 (month) -> OR (BEFORE 02-Dec-2026) (SINCE 31-Dec-2026)
+        assert_eq!(
+            structured_search_criteria("-on:2026-12", "j@e.com", false, now_ms),
+            "OR (BEFORE 02-Dec-2026) (SINCE 31-Dec-2026)"
+        );
+
+        let cutoff_1d = now_ms - 86_400_000;
+        let cutoff_date = tz::local_date(cutoff_1d);
+        let newer_expected = format!("SINCE {}", fmt(cutoff_date.checked_add((-1_i64).days()).unwrap()));
+        // older_than:1d -> cutoff_date + 2d (1d for inclusive cutoff date, 1d for tz skew)
+        let older_expected = format!("BEFORE {}", fmt(cutoff_date.checked_add(2_i64.days()).unwrap()));
+        assert_eq!(
+            structured_search_criteria("newer_than:1d", "j@e.com", false, now_ms),
+            newer_expected
+        );
+        assert_eq!(
+            structured_search_criteria("older_than:1d", "j@e.com", false, now_ms),
+            older_expected
+        );
+        assert_eq!(
+            structured_search_criteria("-older_than:1d", "j@e.com", false, now_ms),
+            newer_expected
+        );
+        assert_eq!(
+            structured_search_criteria("-newer_than:1d", "j@e.com", false, now_ms),
+            older_expected
+        );
+        let _ = d_2026_12_01;
+
+        // Unrepresentable OR branches omit the whole OR query rather than narrowing it.
+        assert_eq!(
+            structured_search_criteria("from:alice OR has:attachment", "j@e.com", false, now_ms),
+            ""
+        );
+        assert_eq!(
+            structured_search_criteria("has:attachment OR is:unread", "j@e.com", false, now_ms),
+            ""
+        );
+        assert_eq!(
+            structured_search_criteria("from:alice OR café", "j@e.com", false, now_ms),
+            ""
+        );
+        // Representable branch with an extra AND filter alongside another OR branch still narrows safely.
+        assert_eq!(
+            structured_search_criteria(
+                "from:alice has:attachment OR is:unread",
+                "j@e.com",
+                false,
+                now_ms,
+            ),
+            "OR (FROM \"alice\") (UNSEEN)"
+        );
+    }
+
+    #[test]
+    fn literal_minus_enforces_rfc7888_4096_byte_cap() {
+        let now_ms = overlook_core::tz::parse_rfc3339("2026-12-04T15:00:00Z").unwrap();
+        let exact_4096 = format!("é{}", "a".repeat(4094));
+        assert_eq!(exact_4096.len(), 4096);
+        let over_4096 = format!("é{}", "a".repeat(4095));
+        assert_eq!(over_4096.len(), 4097);
+
+        // LITERAL- (4096 cap) allows 4096 bytes and omits >4096 bytes.
+        let ok = search_criteria_with_limit(&[exact_4096.clone()], Some(RFC7888_LITERAL_MINUS_MAX_BYTES));
+        assert!(ok.starts_with("CHARSET UTF-8 TEXT {4096+}\r\n"));
+
+        let dropped = search_criteria_with_limit(&[over_4096.clone()], Some(RFC7888_LITERAL_MINUS_MAX_BYTES));
+        assert_eq!(dropped, "");
+
+        let query_ok = format!("subject:\"{exact_4096}\"");
+        assert!(structured_search_criteria_with_limit(
+            &query_ok,
+            "j@e.com",
+            Some(RFC7888_LITERAL_MINUS_MAX_BYTES),
+            now_ms,
+        )
+        .contains("{4096+}"));
+
+        let query_over = format!("subject:\"{over_4096}\"");
+        assert_eq!(
+            structured_search_criteria_with_limit(
+                &query_over,
+                "j@e.com",
+                Some(RFC7888_LITERAL_MINUS_MAX_BYTES),
+                now_ms,
+            ),
+            ""
+        );
+
+        // LITERAL+ (unlimited) allows >4096 bytes.
+        assert!(structured_search_criteria_with_limit(&query_over, "j@e.com", Some(usize::MAX), now_ms).contains("{4097+}"));
+    }
+
+    fn run_fut<T>(f: BoxFuture<'_, T>) -> T {
+        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+        fn noop(_: *const ()) {}
+        fn clone(p: *const ()) -> RawWaker {
+            RawWaker::new(p, &VTABLE)
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        let mut f = f;
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_sync_never_drops_burst_exceeding_folder_limit() {
+        use super::fake::{serve, FakeFolder, FakeMessage, FakeState};
+
+        let make_msg = |uid_label: usize| -> FakeMessage {
+            let raw = format!(
+                "From: sender@example.com\r\nTo: jason@example.com\r\nSubject: Msg {uid_label}\r\nDate: Thu, 15 Oct 2026 08:00:00 +0000\r\nMessage-ID: <msg-{uid_label}@example.com>\r\n\r\nbody {uid_label}\r\n"
+            )
+            .into_bytes();
+            FakeMessage::new(&[], "15-Oct-2026 08:00:00 +0000", raw)
+        };
+
+        for use_qresync in [false, true] {
+            let mut state = FakeState::default();
+            if use_qresync {
+                state.capabilities = "IMAP4rev1 UIDPLUS MOVE IDLE SPECIAL-USE LITERAL+ ENABLE CONDSTORE QRESYNC LIST-STATUS".into();
+            }
+            let mut inbox = FakeFolder::new("INBOX", &["\\HasNoChildren"], 1760400000);
+            for i in 1..=5 {
+                inbox.add(make_msg(i));
+            }
+            state.folders = vec![inbox];
+            state.subscribed = ["INBOX"].into_iter().map(str::to_owned).collect();
+
+            let server = serve(state);
+            let servers = MailServers {
+                incoming: ServerEndpoint::new("127.0.0.1", server.addr.port(), Security::None, "jason@example.com"),
+                outgoing: ServerEndpoint::new("127.0.0.1", 1, Security::None, "jason@example.com"),
+                pop3: None,
+                imap: None,
+                oauth: None,
+            };
+            let p = ImapProvider::new(servers, "hunter2")
+                .with_timeout(Duration::from_secs(5))
+                .with_inbox_limit(20);
+            let acct = Account {
+                id: AccountId::from("imap:jason@example.com"),
+                provider: ProviderKind::Imap,
+                display_name: "Jason".into(),
+                email: "jason@example.com".into(),
+                created_at: 0,
+            };
+
+            let snap = run_fut(p.fetch_snapshot(&acct)).unwrap();
+            assert_eq!(snap.message_ids.len(), 5);
+            let mut cp = snap.checkpoint.unwrap();
+
+            // Add 250 new UIDs (6..=255), exceeding the per-cycle cap (200).
+            {
+                let mut s = server.state.lock().unwrap();
+                let inbox = s.folder_mut("INBOX");
+                for i in 6..=255 {
+                    inbox.add(make_msg(i));
+                }
+            }
+
+            let mut synced_uids: BTreeSet<u32> = BTreeSet::new();
+            let c1 = run_fut(p.fetch_changes(&acct, &cp)).unwrap();
+            assert_eq!(c1.message_ids.len(), 200);
+            for id in &c1.message_ids {
+                synced_uids.insert(MessageRef::parse(id).unwrap().uid);
+            }
+            cp = c1.checkpoint.unwrap();
+            let cp1 = Checkpoint::parse(&cp).unwrap();
+            assert_eq!(cp1.folders["INBOX"].highest_uid, 205);
+            assert_eq!(cp1.folders["INBOX"].uid_next, 0, "uid_next stays 0 until catch-up finishes");
+
+            // Cycle 2 catches up the remaining 50 UIDs (206..=255).
+            let c2 = run_fut(p.fetch_changes(&acct, &cp)).unwrap();
+            assert_eq!(c2.message_ids.len(), 50);
+            for id in &c2.message_ids {
+                synced_uids.insert(MessageRef::parse(id).unwrap().uid);
+            }
+            cp = c2.checkpoint.unwrap();
+            let cp2 = Checkpoint::parse(&cp).unwrap();
+            assert_eq!(cp2.folders["INBOX"].highest_uid, 255);
+            assert_eq!(cp2.folders["INBOX"].uid_next, 256);
+
+            let expected: BTreeSet<u32> = (6..=255).collect();
+            assert_eq!(synced_uids, expected, "every UID 6..=255 synced (qresync={use_qresync})");
+
+            // Quiet cycle produces no new mail, and verify_changes sees zero untracked messages.
+            let quiet = run_fut(p.fetch_changes(&acct, &cp)).unwrap();
+            assert!(quiet.message_ids.is_empty() && quiet.upserts.is_empty());
+            let verified = run_fut(p.verify_changes(&acct, quiet.checkpoint.as_deref().unwrap())).unwrap();
+            assert!(verified.untracked.is_empty(), "{:?}", verified.untracked);
+            assert_eq!(verified.complete.unwrap().len(), 255);
+        }
+    }
+
+    #[test]
+    fn search_server_includes_trash_and_spam_when_targeted_and_respects_literal_minus_cap() {
+        use super::fake::{serve, FakeFolder, FakeMessage, FakeState};
+
+        let make_msg = |subject: &str, body: &str| -> FakeMessage {
+            let raw = format!(
+                "From: x@example.com\r\nTo: jason@example.com\r\nSubject: {subject}\r\nDate: Thu, 15 Oct 2026 08:00:00 +0000\r\nMessage-ID: <{subject}@example.com>\r\n\r\n{body}\r\n"
+            )
+            .into_bytes();
+            FakeMessage::new(&[], "15-Oct-2026 08:00:00 +0000", raw)
+        };
+
+        let mut state = FakeState::default();
+        state.capabilities = "IMAP4rev1 UIDPLUS MOVE IDLE SPECIAL-USE LITERAL- ENABLE".into();
+        let mut inbox = FakeFolder::new("INBOX", &["\\HasNoChildren"], 1760400000);
+        inbox.add(make_msg("inbox-contract", "contract in inbox"));
+        let mut trash = FakeFolder::new("Trash", &["\\HasNoChildren", "\\Trash"], 1760400003);
+        trash.add(make_msg("trash-contract", "contract in trash"));
+        let mut spam = FakeFolder::new("Spam", &["\\HasNoChildren", "\\Junk"], 1760400004);
+        spam.add(make_msg("spam-contract", "contract in spam"));
+        state.folders = vec![inbox, trash, spam];
+        state.subscribed = ["INBOX", "Trash", "Spam"].into_iter().map(str::to_owned).collect();
+
+        let server = serve(state);
+        let servers = MailServers {
+            incoming: ServerEndpoint::new("127.0.0.1", server.addr.port(), Security::None, "jason@example.com"),
+            outgoing: ServerEndpoint::new("127.0.0.1", 1, Security::None, "jason@example.com"),
+            pop3: None,
+            imap: None,
+            oauth: None,
+        };
+        let p = ImapProvider::new(servers, "hunter2").with_timeout(Duration::from_secs(5));
+        let acct = Account {
+            id: AccountId::from("imap:jason@example.com"),
+            provider: ProviderKind::Imap,
+            display_name: "Jason".into(),
+            email: "jason@example.com".into(),
+            created_at: 0,
+        };
+
+        // Default query skips Trash & Spam.
+        assert_eq!(
+            run_fut(p.search(&acct, "contract", 20)).unwrap(),
+            vec![MessageRef::provider_id("INBOX", 1760400000, 1)]
+        );
+        // in:trash searches Trash.
+        assert_eq!(
+            run_fut(p.search(&acct, "in:trash contract", 20)).unwrap(),
+            vec![MessageRef::provider_id("Trash", 1760400003, 1)]
+        );
+        // in:spam searches Spam.
+        assert_eq!(
+            run_fut(p.search(&acct, "in:spam contract", 20)).unwrap(),
+            vec![MessageRef::provider_id("Spam", 1760400004, 1)]
+        );
+        // in:anywhere searches all three.
+        let anywhere = run_fut(p.search(&acct, "in:anywhere contract", 20)).unwrap();
+        assert_eq!(anywhere.len(), 3);
+
+        // Server only advertised LITERAL-: verify capabilities and >4096-byte non-ASCII search doesn't emit {n+}.
+        let caps = p.capabilities();
+        assert!(caps.literal_plus && caps.literal_minus_only);
+        assert_eq!(caps.non_sync_literal_limit(), Some(4096));
+        let huge_non_ascii = format!("é{}", "a".repeat(4100));
+        let mark = server.state.lock().unwrap().log.len();
+        assert!(run_fut(p.search(&acct, &huge_non_ascii, 20)).unwrap().is_empty());
+        assert!(
+            !server.state.lock().unwrap().log[mark..]
+                .iter()
+                .any(|l| l.contains("UID SEARCH")),
+            "oversized non-ASCII literal must not be sent under LITERAL-"
+        );
     }
 }

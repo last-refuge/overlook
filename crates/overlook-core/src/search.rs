@@ -407,17 +407,22 @@ impl ParsedSearchQuery {
 
     /// Translates the parsed query into Gmail search syntax (`messages.list?q=...`).
     pub fn to_gmail_query(&self) -> String {
+        self.to_gmail_query_at(crate::time::now())
+    }
+
+    /// Deterministic version of [`Self::to_gmail_query`] using `now_ms` for relative dates.
+    pub fn to_gmail_query_at(&self, now_ms: Timestamp) -> String {
         let rendered: Vec<String> = self
             .branches
             .iter()
             .filter(|b| !b.is_empty())
-            .map(branch_to_gmail)
+            .map(|b| branch_to_gmail(b, now_ms))
             .collect();
         rendered.join(" OR ")
     }
 }
 
-fn branch_to_gmail(b: &SearchBranch) -> String {
+fn branch_to_gmail(b: &SearchBranch, now_ms: Timestamp) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(b.terms.len() + b.filters.len());
     for term in &b.terms {
         let clean = term.value.replace(['"', '\0'], "");
@@ -440,7 +445,7 @@ fn branch_to_gmail(b: &SearchBranch) -> String {
             SearchFilter::Bcc { raw, .. } => format!("bcc:{}", quote_if_spaced(raw)),
             SearchFilter::Participant { raw, .. } => {
                 let v = quote_if_spaced(raw);
-                format!("(from:{v} OR to:{v} OR cc:{v})")
+                format!("(from:{v} OR to:{v} OR cc:{v} OR bcc:{v})")
             }
             SearchFilter::Subject { raw, .. } => format!("subject:{}", quote_if_spaced(raw)),
             SearchFilter::Filename { raw, .. } => format!("filename:{}", quote_if_spaced(raw)),
@@ -457,13 +462,30 @@ fn branch_to_gmail(b: &SearchBranch) -> String {
                 IsFilter::Sent => "in:sent".to_owned(),
                 IsFilter::Snoozed => "is:snoozed".to_owned(),
             },
-            SearchFilter::In { raw, .. } => format!("in:{}", quote_if_spaced(raw)),
-            SearchFilter::After { raw } => format!("after:{raw}"),
-            SearchFilter::Before { raw } => format!("before:{raw}"),
+            SearchFilter::In { mailbox, raw } => {
+                if mailbox == "archive" {
+                    "(-in:inbox -in:sent -in:trash -in:spam -in:drafts)".to_owned()
+                } else {
+                    format!("in:{}", quote_if_spaced(raw))
+                }
+            }
+            SearchFilter::After { raw } => {
+                if let Some((start, _)) = resolve_date_range(raw, now_ms) {
+                    format!("after:{}", tz::local_date(start))
+                } else {
+                    format!("after:{raw}")
+                }
+            }
+            SearchFilter::Before { raw } => {
+                if let Some((start, _)) = resolve_date_range(raw, now_ms) {
+                    format!("before:{}", tz::local_date(start))
+                } else {
+                    format!("before:{raw}")
+                }
+            }
             SearchFilter::On { raw } => {
-                if let Some(d) = tz::parse_date(&raw.replace('/', "-")) {
-                    let next = tz::local_date(tz::add_days(tz::date_start(d), 1));
-                    format!("(after:{d} before:{next})")
+                if let Some((start, end)) = resolve_date_range(raw, now_ms) {
+                    format!("(after:{} before:{})", tz::local_date(start), tz::local_date(end))
                 } else {
                     format!("on:{raw}")
                 }
@@ -591,9 +613,9 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
                             });
                         } else {
                             // Recognized prefix with invalid syntax (e.g. `larger:abc` mid-typing):
-                            // keep as skipped/unmatched literal so it does not match everything.
+                            // keep as positive unmatched literal so even negated forms never match everything.
                             branches.last_mut().expect("at least one branch").terms.push(SearchTextTerm {
-                                negated,
+                                negated: false,
                                 value: input[word_start..token_end].replace(['"', '\0'], ""),
                                 quoted: false,
                             });
@@ -665,9 +687,18 @@ fn build_filter(prefix: SearchPrefix, raw: &str) -> Option<SearchFilter> {
             mailbox: pattern,
             raw: clean.to_owned(),
         }),
-        SearchPrefix::After => Some(SearchFilter::After { raw: clean.to_owned() }),
-        SearchPrefix::Before => Some(SearchFilter::Before { raw: clean.to_owned() }),
-        SearchPrefix::On => Some(SearchFilter::On { raw: clean.to_owned() }),
+        SearchPrefix::After => {
+            resolve_date_range(clean, 0)?;
+            Some(SearchFilter::After { raw: clean.to_owned() })
+        }
+        SearchPrefix::Before => {
+            resolve_date_range(clean, 0)?;
+            Some(SearchFilter::Before { raw: clean.to_owned() })
+        }
+        SearchPrefix::On => {
+            resolve_date_range(clean, 0)?;
+            Some(SearchFilter::On { raw: clean.to_owned() })
+        }
         SearchPrefix::NewerThan => {
             resolve_relative_duration_ms(clean)?;
             Some(SearchFilter::NewerThan { raw: clean.to_owned() })
@@ -749,19 +780,19 @@ pub fn resolve_date_range(raw: &str, now_ms: Timestamp) -> Option<(Timestamp, Ti
 /// Resolves relative durations such as `7d`, `2w`, `3m`, `1y` into milliseconds.
 pub fn resolve_relative_duration_ms(raw: &str) -> Option<i64> {
     let s = raw.trim().to_ascii_lowercase();
-    if s.len() < 2 {
+    let (split_at, unit) = s.char_indices().next_back()?;
+    if split_at == 0 || !matches!(unit, 'd' | 'w' | 'm' | 'y') {
         return None;
     }
-    let (num, unit) = s.split_at(s.len() - 1);
-    let count: i64 = num.parse().ok()?;
+    let count: i64 = s[..split_at].parse().ok()?;
     if count <= 0 {
         return None;
     }
     let days = match unit {
-        "d" => count,
-        "w" => count.checked_mul(7)?,
-        "m" => count.checked_mul(30)?,
-        "y" => count.checked_mul(365)?,
+        'd' => count,
+        'w' => count.checked_mul(7)?,
+        'm' => count.checked_mul(30)?,
+        'y' => count.checked_mul(365)?,
         _ => return None,
     };
     days.checked_mul(DAY_MS)
@@ -832,12 +863,25 @@ fn branch_matches_message(
         }
     }
     for pred in &branch.filters {
-        let matched = filter_matches_message(&pred.filter, msg, owner_email, labels, is_snoozed, now_ms);
-        if matched == pred.negated {
+        if !predicate_matches_message(pred, msg, owner_email, labels, is_snoozed, now_ms) {
             return false;
         }
     }
     true
+}
+
+fn predicate_matches_message(
+    pred: &FilterPredicate,
+    msg: &Message,
+    owner_email: &str,
+    labels: &[Label],
+    is_snoozed: bool,
+    now_ms: Timestamp,
+) -> bool {
+    match filter_matches_message(&pred.filter, msg, owner_email, labels, is_snoozed, now_ms) {
+        Some(matched) => matched != pred.negated,
+        None => false,
+    }
 }
 
 fn lazy_haystack(msg: &Message) -> String {
@@ -864,6 +908,12 @@ fn lazy_haystack(msg: &Message) -> String {
     .to_ascii_lowercase()
 }
 
+fn has_label_kind(msg: &Message, labels: &[Label], kind: LabelKind) -> bool {
+    msg.label_ids
+        .iter()
+        .any(|id| labels.iter().any(|l| &l.id == id && l.kind == kind))
+}
+
 fn filter_matches_message(
     filter: &SearchFilter,
     msg: &Message,
@@ -871,8 +921,8 @@ fn filter_matches_message(
     labels: &[Label],
     is_snoozed: bool,
     now_ms: Timestamp,
-) -> bool {
-    match filter {
+) -> Option<bool> {
+    let matched = match filter {
         SearchFilter::From { pattern, .. } => address_matches_pattern(&msg.from, pattern, owner_email),
         SearchFilter::To { pattern, .. } => msg.to.iter().any(|a| address_matches_pattern(a, pattern, owner_email)),
         SearchFilter::Cc { pattern, .. } => msg.cc.iter().any(|a| address_matches_pattern(a, pattern, owner_email)),
@@ -897,48 +947,65 @@ fn filter_matches_message(
             IsFilter::Read => msg.is_read,
             IsFilter::Starred => msg.is_starred,
             IsFilter::Important => msg.is_important,
-            IsFilter::Sent => {
-                msg.is_outgoing
-                    || msg.label_ids.iter().any(|id| {
-                        labels.iter().any(|l| &l.id == id && l.kind == LabelKind::Sent)
-                    })
-            }
+            IsFilter::Sent => msg.is_outgoing || has_label_kind(msg, labels, LabelKind::Sent),
             IsFilter::Snoozed => is_snoozed,
         },
         SearchFilter::In { mailbox, .. } => match mailbox.as_str() {
             "anywhere" | "all" => true,
             "starred" => msg.is_starred,
             "snoozed" => is_snoozed,
-            "archive" => !msg.label_ids.iter().any(|id| {
-                labels.iter().any(|l| {
-                    &l.id == id
-                        && matches!(
-                            l.kind,
-                            LabelKind::Inbox | LabelKind::Trash | LabelKind::Spam | LabelKind::Drafts
-                        )
-                })
-            }),
+            "inbox" => !is_snoozed && has_label_kind(msg, labels, LabelKind::Inbox) && !has_label_kind(msg, labels, LabelKind::Trash),
+            "sent" => has_label_kind(msg, labels, LabelKind::Sent) && !has_label_kind(msg, labels, LabelKind::Trash),
+            "drafts" => has_label_kind(msg, labels, LabelKind::Drafts) && !has_label_kind(msg, labels, LabelKind::Trash),
+            "trash" => has_label_kind(msg, labels, LabelKind::Trash),
+            "spam" => has_label_kind(msg, labels, LabelKind::Spam),
+            "archive" => {
+                let archive_folder = labels
+                    .iter()
+                    .find(|l| l.kind == LabelKind::Archive && l.provider_id.is_some());
+                !has_label_kind(msg, labels, LabelKind::Trash)
+                    && !has_label_kind(msg, labels, LabelKind::Spam)
+                    && !has_label_kind(msg, labels, LabelKind::Drafts)
+                    && if let Some(archive) = archive_folder {
+                        msg.has_label(&archive.id) || msg.label_ids.is_empty()
+                    } else {
+                        !has_label_kind(msg, labels, LabelKind::Inbox)
+                            && !has_label_kind(msg, labels, LabelKind::Sent)
+                    }
+            }
             other => msg.label_ids.iter().any(|id| {
                 labels.iter().any(|l| {
                     &l.id == id
-                        && (l.kind.as_key().eq_ignore_ascii_case(other)
+                        && l.kind == LabelKind::User
+                        && (l.name.eq_ignore_ascii_case(other)
                             || l.name.to_ascii_lowercase().contains(other))
                 })
             }),
         },
-        SearchFilter::After { raw } => resolve_date_range(raw, now_ms)
-            .is_some_and(|(start, _)| msg.date >= start),
-        SearchFilter::Before { raw } => resolve_date_range(raw, now_ms)
-            .is_some_and(|(start, _)| msg.date < start),
-        SearchFilter::On { raw } => resolve_date_range(raw, now_ms)
-            .is_some_and(|(start, end)| msg.date >= start && msg.date < end),
-        SearchFilter::NewerThan { raw } => resolve_relative_duration_ms(raw)
-            .is_some_and(|dur| msg.date >= now_ms.saturating_sub(dur)),
-        SearchFilter::OlderThan { raw } => resolve_relative_duration_ms(raw)
-            .is_some_and(|dur| msg.date < now_ms.saturating_sub(dur)),
+        SearchFilter::After { raw } => {
+            let (start, _) = resolve_date_range(raw, now_ms)?;
+            msg.date >= start
+        }
+        SearchFilter::Before { raw } => {
+            let (start, _) = resolve_date_range(raw, now_ms)?;
+            msg.date < start
+        }
+        SearchFilter::On { raw } => {
+            let (start, end) = resolve_date_range(raw, now_ms)?;
+            msg.date >= start && msg.date < end
+        }
+        SearchFilter::NewerThan { raw } => {
+            let dur = resolve_relative_duration_ms(raw)?;
+            msg.date >= now_ms.saturating_sub(dur)
+        }
+        SearchFilter::OlderThan { raw } => {
+            let dur = resolve_relative_duration_ms(raw)?;
+            msg.date < now_ms.saturating_sub(dur)
+        }
         SearchFilter::Larger { bytes, .. } => estimated_message_bytes(msg) >= *bytes,
         SearchFilter::Smaller { bytes, .. } => estimated_message_bytes(msg) <= *bytes,
-    }
+    };
+    Some(matched)
 }
 
 fn estimated_message_bytes(msg: &Message) -> u64 {
@@ -1352,10 +1419,147 @@ mod tests {
         assert_eq!(parse_size_bytes("5M"), Some(5 * 1024 * 1024));
         assert_eq!(resolve_relative_duration_ms("7d"), Some(7 * DAY_MS));
         assert_eq!(resolve_relative_duration_ms("2w"), Some(14 * DAY_MS));
+        assert_eq!(resolve_relative_duration_ms("7D"), Some(7 * DAY_MS));
+        // Multi-byte UTF-8 inputs must return None cleanly instead of panicking on byte slicing.
+        assert_eq!(resolve_relative_duration_ms("é"), None);
+        assert_eq!(resolve_relative_duration_ms("7日"), None);
+        assert_eq!(resolve_relative_duration_ms("éd"), None);
+        assert_eq!(resolve_relative_duration_ms("日"), None);
+        assert_eq!(resolve_relative_duration_ms(""), None);
+        assert_eq!(resolve_relative_duration_ms("0d"), None);
+        assert_eq!(resolve_relative_duration_ms("-3d"), None);
         let now_ms = tz::parse_rfc3339("2026-12-04T15:00:00Z").unwrap();
         let (start, end) = resolve_date_range("yesterday", now_ms).unwrap();
         assert_eq!(end - start, DAY_MS);
         let (m_start, m_end) = resolve_date_range("2026-11", now_ms).unwrap();
         assert_eq!(m_end - m_start, 30 * DAY_MS);
+    }
+
+    #[test]
+    fn invalid_negated_dates_match_nothing() {
+        let msg = sample_msg();
+        let labels = vec![label("lbl-inbox", LabelKind::Inbox, "Inbox")];
+        let now_ms = tz::parse_rfc3339("2026-12-04T12:00:00Z").unwrap();
+
+        for query in [
+            "-after:bogus",
+            "-before:not-a-date",
+            "-on:garbage",
+            "-newer_than:bogus",
+            "-older_than:7日",
+        ] {
+            let parsed = parse_query(query);
+            assert!(
+                !parsed.matches_message(&msg, "me@example.com", &labels, false, now_ms),
+                "{query} must not match"
+            );
+        }
+
+        for filter in [
+            SearchFilter::After { raw: "bogus".into() },
+            SearchFilter::Before { raw: "bogus".into() },
+            SearchFilter::On { raw: "bogus".into() },
+            SearchFilter::NewerThan { raw: "7日".into() },
+            SearchFilter::OlderThan { raw: "é".into() },
+        ] {
+            let direct = ParsedSearchQuery {
+                branches: vec![SearchBranch {
+                    terms: vec![],
+                    filters: vec![FilterPredicate { negated: true, filter }],
+                }],
+                chips: vec![],
+            };
+            assert!(
+                !direct.matches_message(&msg, "me@example.com", &labels, false, now_ms),
+                "unparseable negated predicate must never invert to true"
+            );
+        }
+
+        // Valid negated date filters still invert normally.
+        assert!(parse_query("-after:2026-12-10").matches_message(&msg, "me@example.com", &labels, false, now_ms));
+    }
+
+    #[test]
+    fn in_filter_uses_exact_system_labels_archive_semantics_and_snooze_exclusion() {
+        let now_ms = tz::parse_rfc3339("2026-12-04T12:00:00Z").unwrap();
+        let mut archive_folder = label("lbl-archive", LabelKind::Archive, "Archive");
+        archive_folder.provider_id = Some(crate::ids::ProviderId("Archive".into()));
+
+        let gmail_labels = vec![
+            label("lbl-inbox", LabelKind::Inbox, "Inbox"),
+            label("lbl-sent", LabelKind::Sent, "Sent"),
+            label("lbl-trash", LabelKind::Trash, "Trash"),
+            label("lbl-spam", LabelKind::Spam, "Spam"),
+            label("lbl-drafts", LabelKind::Drafts, "Drafts"),
+            label("lbl-consent", LabelKind::User, "Consent"),
+            label("lbl-not-spam", LabelKind::User, "Not Spam"),
+            label("lbl-inbox-backup", LabelKind::User, "Inbox Backup"),
+        ];
+
+        let mut consent_msg = sample_msg();
+        consent_msg.label_ids = [LabelId::from("lbl-consent")].into_iter().collect();
+        assert!(!parse_query("in:sent").matches_message(&consent_msg, "me@example.com", &gmail_labels, false, now_ms));
+        assert!(parse_query("in:consent").matches_message(&consent_msg, "me@example.com", &gmail_labels, false, now_ms));
+
+        let mut not_spam_msg = sample_msg();
+        not_spam_msg.label_ids = [LabelId::from("lbl-not-spam")].into_iter().collect();
+        assert!(!parse_query("in:spam").matches_message(&not_spam_msg, "me@example.com", &gmail_labels, false, now_ms));
+
+        let mut inbox_backup_msg = sample_msg();
+        inbox_backup_msg.label_ids = [LabelId::from("lbl-inbox-backup")].into_iter().collect();
+        assert!(!parse_query("in:inbox").matches_message(&inbox_backup_msg, "me@example.com", &gmail_labels, false, now_ms));
+
+        // Snoozed conversations are excluded from in:inbox.
+        let inbox_msg = sample_msg();
+        assert!(parse_query("in:inbox").matches_message(&inbox_msg, "me@example.com", &gmail_labels, false, now_ms));
+        assert!(!parse_query("in:inbox").matches_message(&inbox_msg, "me@example.com", &gmail_labels, true, now_ms));
+        assert!(parse_query("in:snoozed").matches_message(&inbox_msg, "me@example.com", &gmail_labels, true, now_ms));
+
+        // Sent-only mail is excluded from in:archive.
+        let mut sent_only = sample_msg();
+        sent_only.label_ids = [LabelId::from("lbl-sent")].into_iter().collect();
+        assert!(!parse_query("in:archive").matches_message(&sent_only, "me@example.com", &gmail_labels, false, now_ms));
+
+        // Gmail: custom-folder-only mail is in archive; IMAP with server Archive folder: excluded.
+        assert!(parse_query("in:archive").matches_message(&consent_msg, "me@example.com", &gmail_labels, false, now_ms));
+        let mut imap_labels = gmail_labels;
+        imap_labels.push(archive_folder);
+        assert!(!parse_query("in:archive").matches_message(&consent_msg, "me@example.com", &imap_labels, false, now_ms));
+        let mut archived_msg = sample_msg();
+        archived_msg.label_ids = [LabelId::from("lbl-archive")].into_iter().collect();
+        assert!(parse_query("in:archive").matches_message(&archived_msg, "me@example.com", &imap_labels, false, now_ms));
+    }
+
+    #[test]
+    fn to_gmail_query_translates_relative_dates_archive_and_participant_bcc() {
+        let now_ms = tz::parse_rfc3339("2026-12-04T12:00:00Z").unwrap();
+        let today = tz::local_date(now_ms);
+        let tomorrow = tz::local_date(tz::add_days(tz::day_start(now_ms), 1));
+        let yesterday = tz::local_date(tz::add_days(tz::day_start(now_ms), -1));
+
+        assert_eq!(
+            parse_query("participant:alice@example.com").to_gmail_query_at(now_ms),
+            "(from:alice@example.com OR to:alice@example.com OR cc:alice@example.com OR bcc:alice@example.com)"
+        );
+        assert_eq!(
+            parse_query("in:archive").to_gmail_query_at(now_ms),
+            "(-in:inbox -in:sent -in:trash -in:spam -in:drafts)"
+        );
+        assert_eq!(
+            parse_query("on:today").to_gmail_query_at(now_ms),
+            format!("(after:{today} before:{tomorrow})")
+        );
+        assert_eq!(
+            parse_query("on:2026-11").to_gmail_query_at(now_ms),
+            "(after:2026-11-01 before:2026-12-01)"
+        );
+        assert_eq!(
+            parse_query("after:today").to_gmail_query_at(now_ms),
+            format!("after:{today}")
+        );
+        assert_eq!(
+            parse_query("before:yesterday").to_gmail_query_at(now_ms),
+            format!("before:{yesterday}")
+        );
     }
 }

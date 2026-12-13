@@ -90,6 +90,7 @@ pub fn imap_providers(servers: MailServers, credential: impl Into<Credential>, o
 #[derive(Default)]
 struct AccountSignIn {
     generation: Option<u64>,
+    session: Option<Arc<MicrosoftSession>>,
     io: Arc<Mutex<()>>,
 }
 
@@ -104,13 +105,29 @@ impl SignInGenerations {
         self.last += 1;
         let entry = self.accounts.entry(account.clone()).or_default();
         entry.generation = Some(self.last);
+        entry.session = None;
         self.last
     }
 
-    fn clear(&mut self, account: &AccountId) {
-        if let Some(entry) = self.accounts.get_mut(account) {
-            entry.generation = None;
+    fn set_session(&mut self, account: &AccountId, generation: u64, session: Arc<MicrosoftSession>) {
+        let entry = self.accounts.entry(account.clone()).or_default();
+        if entry.generation == Some(generation) {
+            entry.session = Some(session);
         }
+    }
+
+    fn live_session(&self, account: &AccountId) -> Option<Arc<MicrosoftSession>> {
+        self.accounts
+            .get(account)
+            .and_then(|e| e.generation.and(e.session.as_ref()))
+            .filter(|s| s.is_active())
+            .cloned()
+    }
+
+    fn clear(&mut self, account: &AccountId) -> Option<Arc<MicrosoftSession>> {
+        let entry = self.accounts.get_mut(account)?;
+        entry.generation = None;
+        entry.session.take()
     }
 
     fn is_current(&self, account: &AccountId, generation: u64) -> bool {
@@ -162,24 +179,45 @@ fn adopt_with(account: &AccountId, kind: ProviderKind, tokens: OAuthTokens, conf
     let io = account_io_lock(account);
     let _io = io.lock().unwrap_or_else(|p| p.into_inner());
     (vault.save)(account, &tokens, &config)?;
-    let generation = generations().begin(account);
+    let mut gens = generations();
+    let generation = gens.begin(account);
+    let session = Arc::new(build_session(account, kind, tokens, config, generation, vault));
+    gens.set_session(account, generation, session.clone());
+    drop(gens);
     drop(_io);
-    Ok(Arc::new(build_session(account, kind, tokens, config, generation, vault)))
+    Ok(session)
 }
 
 /// The session for an account's stored sign-in (start-up, or the setup dialog when the
-/// account has none running). It becomes the one whose refreshes are stored.
+/// account has none running). Reuses an active session for `account` if one is already
+/// live so its refresh generation is preserved.
 pub fn microsoft_session(account: &AccountId, kind: ProviderKind, tokens: OAuthTokens, config: ClientConfig) -> Arc<MicrosoftSession> {
-    let generation = generations().begin(account);
-    Arc::new(build_session(account, kind, tokens, config, generation, SignInVault::system()))
+    microsoft_session_with(account, kind, tokens, config, SignInVault::system())
 }
 
-/// Stops every session of the account from writing to the keyring. Sign-out and removal call
-/// it before deleting the stored sign-in.
+fn microsoft_session_with(account: &AccountId, kind: ProviderKind, tokens: OAuthTokens, config: ClientConfig, vault: SignInVault) -> Arc<MicrosoftSession> {
+    let io = account_io_lock(account);
+    let _io = io.lock().unwrap_or_else(|p| p.into_inner());
+    let mut gens = generations();
+    if let Some(session) = gens.live_session(account) {
+        return session;
+    }
+    let generation = gens.begin(account);
+    let session = Arc::new(build_session(account, kind, tokens, config, generation, vault));
+    gens.set_session(account, generation, session.clone());
+    session
+}
+
+/// Stops every session of the account from writing to the keyring and clears any cached
+/// session. Sign-out and removal call it before deleting the stored sign-in.
 pub fn end_microsoft_sign_ins(account: &AccountId) {
     let io = account_io_lock(account);
     let _io = io.lock().unwrap_or_else(|p| p.into_inner());
-    generations().clear(account);
+    let session = generations().clear(account);
+    drop(_io);
+    if let Some(session) = session {
+        session.disconnect();
+    }
 }
 
 /// Refreshed tokens go to the keyring with the registration that issued them, and a refresh
@@ -206,9 +244,12 @@ fn build_session(account: &AccountId, kind: ProviderKind, tokens: OAuthTokens, c
     .with_on_invalidated(Box::new(move || {
         let io = account_io_lock(&invalid_id);
         let _io = io.lock().unwrap_or_else(|p| p.into_inner());
-        if !generations().is_current(&invalid_id, generation) {
+        let mut gens = generations();
+        if !gens.is_current(&invalid_id, generation) {
             return;
         }
+        gens.clear(&invalid_id);
+        drop(gens);
         if let Err(e) = (vault.delete)(&invalid_id) {
             warn!("could not delete the rejected Microsoft sign-in: {e}");
         }
@@ -227,11 +268,44 @@ pub fn microsoft_providers(account: &Account, servers: MailServers, session: Arc
     providers
 }
 
-/// Builds a Microsoft account's providers from its stored sign-in. A running session of the
-/// account should be reused instead (see `MailWindow::rebuild_providers_for_download_size`).
+/// Builds a Microsoft account's providers, reusing a live session when one is already
+/// running so concurrent callers (e.g. MCP) never mint a rival generation.
 fn stored_microsoft_providers(account: &Account, servers: MailServers) -> Result<AccountProviders, ProviderIssue> {
-    match credentials::load_microsoft_tokens(&account.id) {
-        Ok(Some((tokens, config))) => Ok(microsoft_providers(account, servers, microsoft_session(&account.id, account.provider, tokens, config))),
+    stored_microsoft_providers_with(account, servers, credentials::load_microsoft_tokens, SignInVault::system())
+}
+
+fn stored_microsoft_providers_with<F>(
+    account: &Account,
+    servers: MailServers,
+    load: F,
+    vault: SignInVault,
+) -> Result<AccountProviders, ProviderIssue>
+where
+    F: FnOnce(&AccountId) -> Result<Option<(OAuthTokens, ClientConfig)>, credentials::VaultError>,
+{
+    if let Some(session) = generations().live_session(&account.id) {
+        return Ok(microsoft_providers(account, servers, session));
+    }
+    let io = account_io_lock(&account.id);
+    let _io = io.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(session) = generations().live_session(&account.id) {
+        return Ok(microsoft_providers(account, servers, session));
+    }
+    match load(&account.id) {
+        Ok(Some((tokens, config))) => {
+            let mut gens = generations();
+            let session = if let Some(session) = gens.live_session(&account.id) {
+                session
+            } else {
+                let generation = gens.begin(&account.id);
+                let session = Arc::new(build_session(&account.id, account.provider, tokens, config, generation, vault));
+                gens.set_session(&account.id, generation, session.clone());
+                session
+            };
+            drop(gens);
+            drop(_io);
+            Ok(microsoft_providers(account, servers, session))
+        }
         Ok(None) => Err(ProviderIssue::SignInRequired(MICROSOFT_SIGN_IN_WORDING.into())),
         Err(e) => Err(ProviderIssue::SignInRequired(e.to_string())),
     }
@@ -398,5 +472,110 @@ mod tests {
 
         let _ = release_tx.send(());
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn providers_for_and_microsoft_session_reuse_live_session_and_preserve_generation() {
+        let store = Store::open_in_memory().unwrap();
+        let account = Account {
+            id: AccountId::from("imap:reuse-session@outlook.com"),
+            display_name: "Reuse Test".into(),
+            email: "reuse-session@outlook.com".into(),
+            provider: ProviderKind::Imap,
+            created_at: 1,
+        };
+        store.upsert_account(&account).unwrap();
+        let servers = MailServers {
+            incoming: ServerEndpoint::new("outlook.office365.com", 993, Security::Tls, &account.email),
+            outgoing: ServerEndpoint::new("smtp.office365.com", 587, Security::StartTls, &account.email),
+            pop3: None,
+            imap: None,
+            oauth: Some(OAuthIssuer::Microsoft),
+        };
+        store.set_servers(&account.id, &servers).unwrap();
+
+        let (vault, log) = recording();
+        let first = stored_microsoft_providers_with(
+            &account,
+            servers.clone(),
+            |_| Ok(Some((tokens("a1", "r1"), config()))),
+            vault.clone(),
+        )
+        .unwrap()
+        .microsoft
+        .unwrap();
+        let first_gen = generations().accounts.get(&account.id).and_then(|e| e.generation).unwrap();
+
+        // Repeated microsoft_session and providers_for calls reuse the live session without bumping generation.
+        let second = microsoft_session_with(&account.id, ProviderKind::Imap, tokens("stale", "stale-r"), config(), vault.clone());
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(generations().is_current(&account.id, first_gen));
+
+        let via_providers_for = providers_for(&account, &SampleProvider::new(), &store).unwrap().microsoft.unwrap();
+        assert!(Arc::ptr_eq(&first, &via_providers_for));
+        assert!(generations().is_current(&account.id, first_gen));
+
+        // A new sign-in replaces the cached session and advances the generation.
+        let adopted = adopt_with(&account.id, ProviderKind::Imap, tokens("a2", "r2"), config(), vault).unwrap();
+        assert!(!Arc::ptr_eq(&first, &adopted));
+        assert!(!generations().is_current(&account.id, first_gen));
+        let after_adopt = providers_for(&account, &SampleProvider::new(), &store).unwrap().microsoft.unwrap();
+        assert!(Arc::ptr_eq(&adopted, &after_adopt));
+        assert_eq!(*log.lock().unwrap(), ["save r2"]);
+
+        // Sign-out clears and disconnects the cached session.
+        end_microsoft_sign_ins(&account.id);
+        assert!(!adopted.is_active());
+        assert!(generations().live_session(&account.id).is_none());
+
+        // A live session keeps its generation across providers_for() so subsequent refreshes persist.
+        let (refresh_vault, refresh_log) = recording();
+        let refresh_acct = AccountId::from("imap:refresh-preserves-gen@outlook.com");
+        let refresh_account = Account {
+            id: refresh_acct.clone(),
+            display_name: "Refresh Test".into(),
+            email: "refresh-preserves-gen@outlook.com".into(),
+            provider: ProviderKind::Imap,
+            created_at: 1,
+        };
+        store.upsert_account(&refresh_account).unwrap();
+        store.set_servers(&refresh_acct, &servers).unwrap();
+        let g = generations().begin(&refresh_acct);
+        let live = Arc::new(
+            build_session(&refresh_acct, ProviderKind::Imap, tokens("old-a", "old-r"), config(), g, refresh_vault)
+                .with_refresher(Box::new(|_, _, _| {
+                    Ok(OAuthTokens {
+                        access_token: "fresh-a".into(),
+                        refresh_token: Some("fresh-r".into()),
+                        expires_at: overlook_core::time::now() + 3_600_000,
+                        scope: None,
+                        signed_in_at: 1,
+                    })
+                })),
+        );
+        generations().set_session(&refresh_acct, g, live.clone());
+        let from_mcp = providers_for(&refresh_account, &SampleProvider::new(), &store).unwrap().microsoft.unwrap();
+        assert!(Arc::ptr_eq(&live, &from_mcp));
+        assert_eq!(from_mcp.access_token(None).unwrap(), "fresh-a");
+        assert_eq!(*refresh_log.lock().unwrap(), ["save fresh-r"]);
+    }
+
+    #[test]
+    fn invalidated_microsoft_session_is_cleared_from_cache() {
+        let account = AccountId::from("imap:invalidate-cache@outlook.com");
+        let (vault, log) = recording();
+        let gen = generations().begin(&account);
+        let session = Arc::new(
+            build_session(&account, ProviderKind::Imap, tokens("a", "r"), config(), gen, vault)
+                .with_refresher(Box::new(|_, _, _| Err(AuthError::Denied("invalid_grant: revoked".into())))),
+        );
+        generations().set_session(&account, gen, session.clone());
+        assert!(generations().live_session(&account).is_some());
+
+        assert!(session.access_token(None).is_err());
+        assert!(!session.is_active());
+        assert!(generations().live_session(&account).is_none());
+        assert!(!generations().is_current(&account, gen));
+        assert_eq!(*log.lock().unwrap(), ["delete"]);
     }
 }

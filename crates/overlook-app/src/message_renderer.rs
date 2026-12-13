@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use overlook_core::MessageRenderer;
 
 use crate::blitz_engine::BlitzHandle;
-use crate::browser_engine::{BrowserEvent, BrowserHandle};
+use crate::browser_engine::{BrowserEvent, BrowserHandle, TileKey};
 
 static BLITZ: AtomicBool = AtomicBool::new(false);
 
@@ -63,10 +63,17 @@ impl DocumentHandle {
         }
     }
 
-    pub fn forget_tile(&self, top: u32, revision: u64) {
+    pub fn forget_tile(&self, key: TileKey, revision: u64) {
         match self {
-            Self::Chromium(h) => h.forget_tile(top, revision),
-            Self::Blitz(h) => h.forget_tile(top, revision),
+            Self::Chromium(h) => h.forget_tile(key, revision),
+            Self::Blitz(h) => h.forget_tile(key, revision),
+        }
+    }
+
+    pub fn visible_columns(&self, left: u32, right: u32) {
+        match self {
+            Self::Chromium(h) => h.visible_columns(left, right),
+            Self::Blitz(h) => h.visible_columns(left, right),
         }
     }
 

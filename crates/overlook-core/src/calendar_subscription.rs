@@ -5,7 +5,8 @@ use crate::calendar::Calendar;
 use crate::ids::{AccountId, CalendarId, CalendarSubscriptionId, EventId};
 use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
-use url::Url;
+use std::net::{IpAddr, Ipv4Addr};
+use url::{Host, Url};
 
 pub const SUBSCRIPTION_ACCOUNT_ID: &str = "subscription";
 pub const SUBSCRIPTION_CALENDAR_PREFIX: &str = "sub:";
@@ -89,9 +90,114 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
         .map(|_| &s[prefix.len()..])
 }
 
+/// Returns `true` when `ip` targets loopback, private, link-local, unspecified,
+/// NAT64-mapped non-global, or otherwise non-routable infrastructure space.
+pub fn is_disallowed_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 0
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (a == 100 && (b & 0xC0) == 64)
+                || (a == 198 && (b & 0xFE) == 18)
+                || a >= 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(&IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            if segs[..6] == [0, 0, 0, 0, 0, 0] {
+                if v6.is_loopback() || v6.is_unspecified() {
+                    return true;
+                }
+                let embedded = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                );
+                return is_disallowed_ip(&IpAddr::V4(embedded));
+            }
+            if segs[0] == 0x0064 && segs[1] == 0xff9b {
+                if segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0 {
+                    let embedded = Ipv4Addr::new(
+                        (segs[6] >> 8) as u8,
+                        segs[6] as u8,
+                        (segs[7] >> 8) as u8,
+                        segs[7] as u8,
+                    );
+                    return is_disallowed_ip(&IpAddr::V4(embedded));
+                }
+                if segs[2] == 0x0001 {
+                    return true;
+                }
+            }
+            if segs[0] == 0x2002 {
+                let embedded = Ipv4Addr::new(
+                    (segs[1] >> 8) as u8,
+                    segs[1] as u8,
+                    (segs[2] >> 8) as u8,
+                    segs[2] as u8,
+                );
+                return is_disallowed_ip(&IpAddr::V4(embedded));
+            }
+            let first = segs[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (first & 0xFE00) == 0xFC00
+                || (first & 0xFFC0) == 0xFE80
+                || (first & 0xFFC0) == 0xFEC0
+        }
+    }
+}
+
+/// Returns `true` when `url` explicitly targets a loopback host (`localhost`, `127.0.0.0/8`, `::1`).
+pub fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(dom)) => dom.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        None => false,
+    }
+}
+
+/// Returns `true` when `url` targets a disallowed local, private, metadata, or non-public host/IP.
+pub fn is_disallowed_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(dom)) => {
+            let lower = dom.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty()
+                || lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower == "local"
+                || lower.ends_with(".local")
+                || lower == "internal"
+                || lower.ends_with(".internal")
+            {
+                return true;
+            }
+            lower
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| is_disallowed_ip(&ip))
+        }
+        Some(Host::Ipv4(ip)) => is_disallowed_ip(&IpAddr::V4(ip)),
+        Some(Host::Ipv6(ip)) => is_disallowed_ip(&IpAddr::V6(ip)),
+        None => true,
+    }
+}
+
 /// Validates and normalizes an iCalendar subscription URL (`webcal://`, `webcals://`, or `https://`).
 /// Query parameters are preserved (often used for published feed tokens), while embedded credentials,
-/// fragments, control characters, and non-HTTPS schemes are rejected without echoing untrusted input.
+/// fragments, control characters, non-HTTPS schemes, and non-public hosts/IPs are rejected without echoing untrusted input.
 pub fn normalize_subscription_url(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
@@ -110,6 +216,9 @@ pub fn normalize_subscription_url(raw: &str) -> Result<String, &'static str> {
     }
     if url.host_str().is_none_or(str::is_empty) {
         return Err("Enter a valid calendar URL.");
+    }
+    if is_disallowed_host(&url) {
+        return Err("Enter a public calendar URL.");
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("Use a calendar URL without embedded usernames or passwords.");
@@ -167,9 +276,52 @@ mod tests {
             "https://?secret=1",
             "webcal://?secret=1",
             "not a url secret",
+            "https://localhost/secret.ics",
+            "https://localhost./secret.ics",
+            "https://sub.localhost./secret.ics",
+            "https://calendar.local./secret.ics",
+            "https://127.0.0.1/secret.ics",
+            "https://0.0.0.1/secret.ics",
+            "https://169.254.169.254/secret.ics",
+            "https://10.0.0.1/secret.ics",
+            "https://[::1]/secret.ics",
+            "https://[64:ff9b::127.0.0.1]/secret.ics",
+            "https://[64:ff9b::169.254.169.254]/secret.ics",
         ] {
             let err = normalize_subscription_url(bad).unwrap_err();
             assert!(!err.contains("secret"), "error echoed input for {bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn disallowed_ip_covers_zero_net_nat64_and_private_ranges() {
+        for bad_ip in [
+            "0.0.0.0",
+            "0.10.20.30",
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+            "::",
+            "::ffff:127.0.0.1",
+            "::127.0.0.1",
+            "fe80::1",
+            "fc00::1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::1",
+            "64:ff9b:1::8.8.8.8",
+        ] {
+            let ip: IpAddr = bad_ip.parse().unwrap();
+            assert!(is_disallowed_ip(&ip), "expected {bad_ip} to be disallowed");
+        }
+        for ok_ip in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111", "64:ff9b::8.8.8.8"] {
+            let ip: IpAddr = ok_ip.parse().unwrap();
+            assert!(!is_disallowed_ip(&ip), "expected {ok_ip} to be allowed");
         }
     }
 

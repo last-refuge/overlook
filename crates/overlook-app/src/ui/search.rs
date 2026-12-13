@@ -162,12 +162,12 @@ impl MailWindow {
         cx: &mut Context<Self>,
     ) {
         let updated = remove_filter_span(&self.search_query, span);
+        self.search_autocomplete.snapshot_value.clear();
+        self.set_search(updated.clone(), window, cx);
         self.search_input.update(cx, |s, cx| {
             s.set_ghost_text(None, cx);
-            s.set_value(updated.clone(), window, cx);
+            s.set_value(updated, window, cx);
         });
-        self.search_autocomplete.snapshot_value.clear();
-        self.set_search(updated, window, cx);
         self.refresh_search_suggestions(window, cx);
     }
 
@@ -711,7 +711,29 @@ impl MailWindow {
     }
 }
 
+pub(super) fn should_apply_search_input_change(current_query: &str, input_value: &str) -> bool {
+    current_query != input_value
+}
+
 fn matches_option(needle: &str, option: &str) -> bool {
     let opt = option.to_ascii_lowercase();
     needle.is_empty() || (opt.contains(needle) && opt != needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_apply_search_input_change;
+
+    #[test]
+    fn programmatic_search_updates_do_not_retrigger_search() {
+        // After accept_search_suggestion / remove_search_filter / on_escape already applied
+        // the new query, the deferred InputEvent::Change carries the same string.
+        assert!(!should_apply_search_input_change("from:alice@example.com ", "from:alice@example.com "));
+        assert!(!should_apply_search_input_change("", ""));
+        // Genuine user edits differ from the previously active search_query.
+        assert!(should_apply_search_input_change("from:", "from:a"));
+        assert!(should_apply_search_input_change("from:alice", "from:alice "));
+        assert!(should_apply_search_input_change("foo", ""));
+        assert!(should_apply_search_input_change("", "f"));
+    }
 }

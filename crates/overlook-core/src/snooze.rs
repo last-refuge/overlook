@@ -128,6 +128,10 @@ pub fn build_snooze_baseline(
     (latest_inbound, message_ids, rfc_ids)
 }
 
+/// How far before `snoozed_at` a reply may be dated and still wake the snooze, allowing for a
+/// sender's clock running slow (5 minutes).
+pub const SNOOZE_WAKE_GRACE_MS: Timestamp = 5 * 60 * 1000;
+
 /// Whether `message` is a genuinely new inbound reply that should wake `snooze`.
 ///
 /// Rejects:
@@ -136,8 +140,9 @@ pub fn build_snooze_baseline(
 /// - messages filed in Trash or Spam
 /// - existing messages already present in `baseline_message_ids`
 /// - re-downloaded copies matching `baseline_rfc_ids`
-/// - older backfill messages at or before `baseline_latest_inbound` (or before `snoozed_at`
-///   when no inbound message existed yet when snoozed)
+/// - older backfill messages at or before `baseline_latest_inbound`
+/// - messages dated before `snoozed_at` (less [`SNOOZE_WAKE_GRACE_MS`] for clock skew), which
+///   arrived before the snooze even when they were downloaded after it
 pub fn is_new_inbound_reply(
     snooze: &ConversationSnooze,
     message: &Message,
@@ -164,10 +169,10 @@ pub fn is_new_inbound_reply(
             return false;
         }
     }
-    match snooze.baseline_latest_inbound {
-        Some(baseline) => message.date > baseline,
-        None => message.date >= snooze.snoozed_at,
+    if message.date < snooze.snoozed_at.saturating_sub(SNOOZE_WAKE_GRACE_MS) {
+        return false;
     }
+    snooze.baseline_latest_inbound.is_none_or(|baseline| message.date > baseline)
 }
 
 fn local_at(date: Date, hour: i8, minute: i8, zone: &TimeZone) -> Option<Timestamp> {
@@ -540,5 +545,31 @@ mod tests {
         // Genuine new inbound reply!
         let reply = msg("m6", "c1", 3000, false, Some("<m6@example.com>"), &["inbox"]);
         assert!(is_new_inbound_reply(&snooze, &reply, Some(&trash), Some(&spam)));
+    }
+
+    #[test]
+    fn reply_sent_before_the_snooze_but_downloaded_after_does_not_wake_it() {
+        let snoozed_at = ts("2026-10-12T14:00:00Z");
+        let snooze = ConversationSnooze {
+            account_id: AccountId::from("acct-a"),
+            conversation_id: ConversationId::from("c1"),
+            wake_at: ts("2026-10-13T13:00:00Z"),
+            snoozed_at,
+            baseline_latest_inbound: Some(ts("2026-10-12T09:00:00Z")),
+            baseline_message_ids: BTreeSet::new(),
+            baseline_rfc_ids: BTreeSet::new(),
+        };
+        // Newer than the baseline, but dated an hour before the snooze: it was already sent.
+        let late_download = msg("m7", "c1", ts("2026-10-12T13:00:00Z"), false, None, &["inbox"]);
+        assert!(!is_new_inbound_reply(&snooze, &late_download, None, None));
+        // A sender whose clock runs a couple of minutes slow still wakes it.
+        let skewed = msg("m8", "c1", snoozed_at - 2 * 60 * 1000, false, None, &["inbox"]);
+        assert!(is_new_inbound_reply(&snooze, &skewed, None, None));
+        let after = msg("m9", "c1", ts("2026-10-12T15:00:00Z"), false, None, &["inbox"]);
+        assert!(is_new_inbound_reply(&snooze, &after, None, None));
+        // With no inbound message when snoozed, the same window applies.
+        let empty = ConversationSnooze { baseline_latest_inbound: None, ..snooze };
+        assert!(!is_new_inbound_reply(&empty, &late_download, None, None));
+        assert!(is_new_inbound_reply(&empty, &skewed, None, None));
     }
 }
