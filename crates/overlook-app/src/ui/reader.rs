@@ -445,7 +445,9 @@ impl MailWindow {
     }
 
     pub(super) fn reading_plain_text(&self) -> bool {
-        self.prefs.prefer_plain_text || !crate::browser_engine::browser_available()
+        self.prefs.prefer_plain_text
+            || (self.prefs.message_renderer == overlook_core::MessageRenderer::Chromium
+                && !crate::browser_engine::browser_available())
     }
 
     pub(super) fn toggle_plain_text(&mut self, cx: &mut Context<Self>) {
@@ -583,7 +585,9 @@ impl MailWindow {
                     })
                     .when(newest.is_some(), |d| {
                         let plain = self.prefs.prefer_plain_text;
-                        let forced = !plain && !crate::browser_engine::browser_available();
+                        let forced = !plain
+                            && self.prefs.message_renderer == overlook_core::MessageRenderer::Chromium
+                            && !crate::browser_engine::browser_available();
                         let label = if forced {
                             "Plain text: no Chromium-based browser was found"
                         } else if plain {

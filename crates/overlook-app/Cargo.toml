@@ -37,6 +37,14 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 ksni = { version = "0.3.7", features = ["blocking"] }
 tempfile = "3"
+blitz-dom = "=0.3.0-beta.7"
+blitz-html = "=0.3.0-beta.7"
+blitz-paint = "=0.3.0-beta.7"
+blitz-traits = "=0.3.0-beta.7"
+anyrender = "0.16"
+anyrender_vello_cpu = "0.20"
+peniko = "0.6"
+data-url = "0.3"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 oo7 = "0.4"

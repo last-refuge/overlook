@@ -159,6 +159,23 @@ Messages with HTML show a short note and a **Show formatted** button. Inline ima
 listed as attachments instead of being embedded. Remote content is never fetched. The
 choice is saved across messages and windows.
 
+### Experimental Blitz renderer
+
+**Settings → Mail → Reading → Message renderer** chooses between **Chromium** (the default)
+and **Blitz (experimental)**. Blitz lays out and paints the same prepared document inside
+Overlook, one worker thread per document, and hands the reading pane the same 512-CSS-pixel
+tiles, so scrolling, tile caching and pre-rendering behave as with Chromium. No browser
+process starts and no Chromium-based browser is needed; the warm Chromium pool is paused.
+Inline `data:` images (including resolved CID attachments) are drawn. Remote images, fonts
+and stylesheets follow the same consent decision as Chromium and go through the same
+anonymous fetcher (HTTPS only, public addresses, bounded redirects, allowed content types,
+per-message request and byte budgets); every other scheme is refused. Bodies use
+light paper; the dark-paper adjustment is Chromium-only. Link clicks go through the same
+allow-list as Chromium, and drag selection, Copy, Select All and the context menu work.
+Known differences: blocked images show no alt text, some centred tables are left-aligned,
+`<caption>` is not drawn, and list indentation can differ. Switching renderer re-renders
+open messages. Reading as plain text still takes priority.
+
 ## Validation
 
 All fixtures are synthetic. Never commit or export private mailbox bodies,

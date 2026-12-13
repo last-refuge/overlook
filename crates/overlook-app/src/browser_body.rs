@@ -1,6 +1,7 @@
 //! Tiled Chromium document. The native reader scrolls this full-height surface;
 //! Chromium only supplies visible tiles and handles live DOM input.
-use crate::browser_engine::{BrowserEvent, BrowserHandle};
+use crate::browser_engine::BrowserEvent;
+use crate::message_renderer::DocumentHandle;
 use gpui_kit::base::AutoScroll;
 use gpui_kit::{prelude::*, *};
 use gpui_kit::component::button::Button;
@@ -259,7 +260,7 @@ pub fn is_rendered(document: &str, allow_remote: bool, dark_paper: Option<u32>, 
 /// it later shows it at once. The Chromium process is released when done.
 pub fn prerender(document: String, allow_remote: bool, dark_paper: Option<u32>, size: (u32, f64), cx: &mut App) -> Task<()> {
     let key = render_key(document_hash(&document, allow_remote, dark_paper), size);
-    let browser = BrowserHandle::new_sized_background(document, allow_remote, dark_paper, Some(size));
+    let browser = DocumentHandle::new_sized_background(document, allow_remote, dark_paper, Some(size));
     browser.visible_range(0, VIEWPORT_HEIGHT);
     let (waker, notified, mut rx) = EventWaker::new();
     let event_waker = waker.clone();
@@ -423,8 +424,8 @@ impl RetryDocument {
         Self { html: Arc::from(html), allow_remote, dark_paper }
     }
 
-    fn start(&self, size: Option<(u32, f64)>) -> BrowserHandle {
-        BrowserHandle::new_sized(self.html.to_string(), self.allow_remote, self.dark_paper, size)
+    fn start(&self, size: Option<(u32, f64)>) -> DocumentHandle {
+        DocumentHandle::new_sized(self.html.to_string(), self.allow_remote, self.dark_paper, size)
     }
 }
 
@@ -441,7 +442,7 @@ struct PendingContextMenu {
 }
 
 pub struct BrowserBody {
-    browser: BrowserHandle,
+    browser: DocumentHandle,
     waker: EventWaker,
     prepared: RetryDocument,
     document_hash: u64,
@@ -485,7 +486,7 @@ impl BrowserBody {
     ) -> Self {
         let (waker, notified, mut rx) = EventWaker::new();
         // Event-driven wakeup loop: sleeps with zero wakeups while idle, and exits
-        // immediately once `BrowserBody` and its `BrowserHandle` are dropped.
+        // immediately once `BrowserBody` and its `DocumentHandle` are dropped.
         cx.spawn(async move |this, cx| {
             while rx.recv().await.is_some() {
                 notified.store(false, Ordering::SeqCst);
@@ -506,7 +507,7 @@ impl BrowserBody {
                 tiles.insert(*top, *h, image.clone());
             }
         }
-        let browser = BrowserHandle::new_sized(prepared.html.to_string(), allow_remote, dark_paper, size);
+        let browser = DocumentHandle::new_sized(prepared.html.to_string(), allow_remote, dark_paper, size);
         let event_waker = waker.clone();
         browser.on_event(move || event_waker.wake());
         Self {
@@ -1288,7 +1289,7 @@ fn browser_handles_key(stroke: &Keystroke) -> bool {
 
 fn document_hash(document: &str, allow_remote: bool, dark_paper: Option<u32>) -> u64 {
     let mut hasher = DefaultHasher::new();
-    (document, allow_remote, dark_paper).hash(&mut hasher);
+    (document, allow_remote, dark_paper, crate::message_renderer::current()).hash(&mut hasher);
     hasher.finish()
 }
 fn local_position(position: Point<Pixels>, bounds: Bounds<Pixels>) -> (f64, f64) {
@@ -1441,12 +1442,12 @@ mod tests {
     }
 
     // Exercise the real worker and frontend ownership without a GUI or BGRA decode.
-    fn chromium_cache_fixture() -> super::BrowserHandle {
+    fn chromium_cache_fixture() -> crate::browser_engine::BrowserHandle {
         let sections = (0..32)
             .map(|i| format!("<section style='height:512px;background:rgb({},{},{})'></section>",
                 i * 7, i * 3, i * 5))
             .collect::<String>();
-        let handle = super::BrowserHandle::new(
+        let handle = crate::browser_engine::BrowserHandle::new(
             format!("<html><head><style>html,body{{margin:0;padding:0}}</style></head><body>{sections}</body></html>"),
             false,
             None,
@@ -1458,7 +1459,7 @@ mod tests {
     }
 
     fn drain_frontend_tiles(
-        handle: &super::BrowserHandle,
+        handle: &crate::browser_engine::BrowserHandle,
         tiles: &mut super::Tiles<Vec<u8>>,
     ) -> (usize, Vec<(u32, u64)>) {
         let mut count = 0;
@@ -1491,7 +1492,7 @@ mod tests {
     }
 
     fn populate_chromium_frontend(
-        handle: &super::BrowserHandle,
+        handle: &crate::browser_engine::BrowserHandle,
         tiles: &mut super::Tiles<Vec<u8>>,
     ) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

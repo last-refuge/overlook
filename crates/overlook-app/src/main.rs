@@ -3,8 +3,10 @@
 mod assets;
 mod autostart;
 mod backup;
+mod blitz_engine;
 mod browser_engine;
 mod browser_body;
+mod message_renderer;
 mod credentials;
 mod caldav_sync;
 mod carddav_sync;

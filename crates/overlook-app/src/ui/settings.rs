@@ -338,7 +338,8 @@ impl MailWindow {
         overlook_core::tz::set_clock_24h(self.prefs.clock_24h);
         crate::notify::set_mirror(self.prefs.omarchy_notifications);
         crate::lifecycle::set_keep_running(self.prefs.keep_running);
-        crate::browser_engine::set_plain_text_only(self.prefs.prefer_plain_text);
+        crate::message_renderer::set(self.prefs.message_renderer);
+        crate::browser_engine::set_chromium_idle(self.prefs.chromium_idle());
         if crate::theme::current_fonts(cx) != self.prefs.fonts {
             crate::theme::apply_fonts(&self.prefs.fonts, cx);
         }
@@ -1810,6 +1811,19 @@ impl MailWindow {
                         this.toggle_plain_text(cx);
                     }
                 })).into_any_element(),
+            ))
+            .child(setting_row(
+                "Message renderer",
+                "Blitz (experimental) draws messages inside Overlook without starting a browser. It is faster, but some layouts, \
+                 alt text and captions differ.",
+                choice(&[("Chromium", MessageRenderer::Chromium), ("Blitz (experimental)", MessageRenderer::Blitz)], prefs.message_renderer, cx, |this, v, _w, cx| {
+                    if this.prefs.message_renderer != v {
+                        this.prefs.message_renderer = v;
+                        this.prerender = None;
+                        this.browser_bodies.borrow_mut().clear();
+                        this.save_prefs(cx);
+                    }
+                }),
             ))
             .child(setting_row(
                 "Remote content",

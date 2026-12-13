@@ -31,7 +31,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_HTML: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_HTML: usize = 8 * 1024 * 1024;
 const MAX_PACKET: usize = 32 * 1024 * 1024;
 const MAX_RESOURCE: u64 = 8 * 1024 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -100,7 +100,7 @@ pub fn set_prewarm(on: bool) {
     set_pool_flag(&POOL_PAUSED, !on);
 }
 
-pub fn set_plain_text_only(on: bool) {
+pub fn set_chromium_idle(on: bool) {
     set_pool_flag(&POOL_PLAIN_TEXT, on);
 }
 
@@ -1208,10 +1208,10 @@ fn process_resources(pid: u32, pending: &mut Vec<u32>) -> u64 {
     }
 }
 
-const MAX_PENDING_RESOURCES: usize = 8;
+pub(crate) const MAX_PENDING_RESOURCES: usize = 8;
 const RESOURCE_WORKER_THREADS: usize = 8;
-const MAX_QUEUED_RESOURCES: usize = 128;
-const MAX_RESOURCE_TOTAL: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_QUEUED_RESOURCES: usize = 128;
+pub(crate) const MAX_RESOURCE_TOTAL: usize = 32 * 1024 * 1024;
 const DOCUMENT_CSP: &str = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline' data: http: https:; img-src data: http: https:; font-src data: http: https:; frame-src 'none'; child-src 'none'; object-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'; media-src 'none'";
 
 struct ResourceJob {
@@ -1385,21 +1385,7 @@ impl Actor {
             }),
         )?;
         let csp_ready_seq = Some(cdp.document_content_calls);
-        // Per-document anonymous agent: cookie-less, no proxy, PublicResolver-checked on every
-        // connection, with TLS keep-alive pooling across resources of the same document.
-        let config = ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .max_idle_connections(16)
-            .max_idle_connections_per_host(8)
-            .max_response_header_size(16384)
-            .timeout_global(Some(Duration::from_secs(4)))
-            .build();
-        let agent = ureq::Agent::with_parts(
-            config,
-            ureq::unversioned::transport::DefaultConnector::default(),
-            PublicResolver,
-        );
+        let agent = anonymous_agent();
         Ok(Self {
             cdp,
             allow_remote,
@@ -2053,7 +2039,7 @@ impl Actor {
     }
 }
 
-fn safe_link(s: &str) -> bool {
+pub(crate) fn safe_link(s: &str) -> bool {
     if s.len() > 8192 || s.chars().any(|c| c.is_control()) {
         return false;
     }
@@ -2107,7 +2093,25 @@ fn public_ip(ip: IpAddr) -> bool {
         }
     }
 }
-fn fetch_resource(agent: &ureq::Agent, url: &str, kind: &str) -> Result<(String, Vec<u8>)> {
+// Per-document anonymous agent: cookie-less, no proxy, PublicResolver-checked on every
+// connection, with TLS keep-alive pooling across resources of the same document.
+pub(crate) fn anonymous_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .max_idle_connections(16)
+        .max_idle_connections_per_host(8)
+        .max_response_header_size(16384)
+        .timeout_global(Some(Duration::from_secs(4)))
+        .build();
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        PublicResolver,
+    )
+}
+
+pub(crate) fn fetch_resource(agent: &ureq::Agent, url: &str, kind: &str) -> Result<(String, Vec<u8>)> {
     fetch_resource_limited(agent, url, kind, MAX_RESOURCE)
 }
 
@@ -2179,21 +2183,20 @@ fn fetch_resource_limited(agent: &ureq::Agent, url: &str, kind: &str, max_bytes:
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let image = matches!(
+        mime.as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif" | "image/svg+xml"
+    );
+    let font = matches!(
+        mime.as_str(),
+        "font/woff" | "font/woff2" | "font/ttf" | "font/otf" | "application/font-woff"
+    );
+    let stylesheet = mime == "text/css";
     let allowed = match kind {
-        "Image" => matches!(
-            mime.as_str(),
-            "image/png"
-                | "image/jpeg"
-                | "image/gif"
-                | "image/webp"
-                | "image/avif"
-                | "image/svg+xml"
-        ),
-        "Font" => matches!(
-            mime.as_str(),
-            "font/woff" | "font/woff2" | "font/ttf" | "font/otf" | "application/font-woff"
-        ),
-        "Stylesheet" => mime == "text/css",
+        "Image" => image,
+        "Font" => font,
+        "Stylesheet" => stylesheet,
+        "Any" => image || font || stylesheet,
         _ => false,
     };
     if !allowed {
@@ -2425,15 +2428,15 @@ mod tests {
     fn plain_text_mode_and_hidden_windows_pause_the_pool_independently() {
         let saved = (POOL_PAUSED.load(Ordering::Acquire), POOL_PLAIN_TEXT.load(Ordering::Acquire));
         set_prewarm(true);
-        set_plain_text_only(false);
+        set_chromium_idle(false);
         assert!(!pool_paused());
-        set_plain_text_only(true);
+        set_chromium_idle(true);
         assert!(pool_paused());
         set_prewarm(false);
         set_prewarm(true);
         assert!(pool_paused());
         set_prewarm(false);
-        set_plain_text_only(false);
+        set_chromium_idle(false);
         assert!(pool_paused());
         set_prewarm(true);
         assert!(!pool_paused());
