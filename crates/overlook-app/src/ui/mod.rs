@@ -4586,8 +4586,17 @@ impl MailWindow {
         }
         let labels = self.labels_for_account(&account);
         // Another account's label would fail while the Archive below went through.
-        let Some(name) = labels.iter().find(|l| l.id == label_id).map(|l| l.name.clone()) else { return };
-        let inbox = labels.iter().find(|l| l.kind == LabelKind::Inbox).map(|l| l.id.clone());
+        let Some(label) = labels.iter().find(|l| l.id == label_id).cloned() else { return };
+        self.move_to_known_label(account, ids, label, window, cx);
+    }
+
+    /// Moves to a label already persisted in the store, even before the index refresh completes.
+    fn move_to_known_label(&mut self, account: AccountId, ids: Vec<MessageId>, label: Label, window: &mut Window, cx: &mut Context<Self>) {
+        if ids.is_empty() || label.account_id != account {
+            return;
+        }
+        let Label { id: label_id, name, .. } = label;
+        let inbox = self.labels_for_account(&account).iter().find(|l| l.kind == LabelKind::Inbox).map(|l| l.id.clone());
         let index = self.index_for(&account);
         let was_in_inbox: Vec<MessageId> = ids
             .iter()

@@ -143,7 +143,7 @@ impl MailWindow {
                                 if should_record_recent_move(&this.account.id, &account_id) {
                                     this.note_recent_move(MailboxView::Label(label.id.clone()));
                                 }
-                                this.move_to_label_for(account_id, messages, label.id, window, cx);
+                                this.move_to_known_label(account_id, messages, label, window, cx);
                                 return;
                             }
                             if !persisted {
