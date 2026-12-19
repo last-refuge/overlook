@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+/// The bundle identifier in `Info.plist`, which macOS notifications are shown under.
+#[cfg(target_os = "macos")]
+const MACOS_BUNDLE_ID: &str = "ai.lastrefuge.Overlook";
+
 /// How important a notification is; picks the glyph and urgency.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -105,6 +109,17 @@ fn send(level: Level, headline: String, body: String) {
                     Ok(s) => tracing::warn!("omarchy notification exited with {s}"),
                     Err(e) => tracing::warn!("omarchy notification failed: {e}"),
                 }
+            }
+            // Left unset, the library looks up an application called "use_default", and macOS
+            // asks the user where it is.
+            #[cfg(target_os = "macos")]
+            {
+                static APPLICATION: std::sync::Once = std::sync::Once::new();
+                APPLICATION.call_once(|| {
+                    if let Err(e) = notify_rust::set_application(MACOS_BUNDLE_ID) {
+                        tracing::warn!("notifications could not be attributed to {MACOS_BUNDLE_ID}: {e}");
+                    }
+                });
             }
             let result = notify_rust::Notification::new()
                 .appname("Overlook")
