@@ -223,6 +223,27 @@ impl MailWindow {
                         )
                     })
                     .child(
+                        Button::new("group-conversations")
+                            .ghost()
+                            .small()
+                            .icon(
+                                icon(if self.prefs.group_by_conversation {
+                                    "messages-square"
+                                } else {
+                                    "mail"
+                                })
+                                .size(px(16.)),
+                            )
+                            .tooltip(if self.prefs.group_by_conversation {
+                                "Show messages separately"
+                            } else {
+                                "Group into conversations"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_group_by_conversation(window, cx)
+                            })),
+                    )
+                    .child(
                         Button::new("density")
                             .ghost()
                             .small()
@@ -383,6 +404,7 @@ impl MailWindow {
             filter: self.filter,
             inbox_tab: self.inbox_focus(),
             searching: self.has_active_search(),
+            grouped: self.prefs.group_by_conversation,
             today: overlook_core::time::local_day(overlook_core::time::now(), &self.time_zone),
             time_zone_revision: self.time_zone_revision,
         };
@@ -394,6 +416,7 @@ impl MailWindow {
                     || prev.filter != key.filter
                     || prev.inbox_tab != key.inbox_tab
                     || prev.searching != key.searching
+                    || prev.grouped != key.grouped
             });
             let rows = self.list_rows();
             self.rows_total.set(rows.iter().filter(|r| !matches!(r, ListRow::Group(..))).count());
@@ -507,7 +530,8 @@ impl MailWindow {
 
     fn render_conversation_row(&self, c: &ConversationSummary, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *cx.palette();
-        let row_ref = super::ConversationRef::of(c);
+        let row_ref = self.row_ref(c);
+        let row_key = row_ref.element_key();
         let selected = self.selected.as_ref() == Some(&row_ref);
         let marked = self.marked.contains(&row_ref);
         // A marked row is tinted like the open one; only the open one gets the edge bar.
@@ -531,7 +555,7 @@ impl MailWindow {
                 .unwrap_or_else(|| name.clone());
             let mark = self.known_account(&c.account_id).map(|a| self.account_mark(&a).render(12., &p));
             h_flex()
-                .id(SharedString::from(format!("acct-badge-{}-{}", c.account_id.0, c.id)))
+                .id(SharedString::from(format!("acct-badge-{row_key}")))
                 .flex_shrink(1.)
                 .min_w(px(0.))
                 .max_w(px(150.))
@@ -556,7 +580,8 @@ impl MailWindow {
         // Dragging one row of a marked set drags the whole set.
         let drag = if marked && self.multi_selected() {
             let n = self.marked.len();
-            super::ConversationDrag { mail: super::DraggedMail::Selection, title: format!("{n} conversations"), count: 0 }
+            let noun = if self.prefs.group_by_conversation { "conversations" } else { "messages" };
+            super::ConversationDrag { mail: super::DraggedMail::Selection, title: format!("{n} {noun}"), count: 0 }
         } else {
             super::ConversationDrag { mail: super::DraggedMail::Conversation(row_ref.clone()), title: c.subject.clone(), count: c.message_count }
         };
@@ -573,7 +598,7 @@ impl MailWindow {
         let extras = !compact && (c.has_attachments || label_name.is_some() || !invitation.is_empty() || extra_snooze_chip.is_some());
 
         div()
-            .id(SharedString::from(format!("conv-{}-{}", c.account_id.0, c.id)))
+            .id(SharedString::from(format!("conv-{row_key}")))
             .group("conversation-row")
             .relative()
             .h_flex()
@@ -715,7 +740,7 @@ impl MailWindow {
                                     let names = files[1..].join(", ");
                                     d.child(
                                         div()
-                                            .id(SharedString::from(format!("more-files-{}-{}", c.account_id.0, c.id)))
+                                            .id(SharedString::from(format!("more-files-{row_key}")))
                                             .child(chip(format!("+{more}"), &p))
                                             .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(names.clone()).build(window, cx)),
                                     )
@@ -725,7 +750,7 @@ impl MailWindow {
                     }),
             )
             .child(
-                Button::new(SharedString::from(format!("star-{}-{}", c.account_id.0, c.id)))
+                Button::new(SharedString::from(format!("star-{row_key}")))
                     .ghost()
                     .xsmall()
                     .icon(
@@ -800,7 +825,8 @@ impl MailWindow {
             (RowAction::ToggleRead, "Mark unread", QuickGlyph::Color(C::Mail))
         });
         actions.push((RowAction::ToggleStar, if state.all_starred { "Unstar" } else { "Star" }, QuickGlyph::Color(C::Star)));
-        let row_ref = super::ConversationRef::of(c);
+        let row_ref = self.row_ref(c);
+        let row_key = row_ref.element_key();
         h_flex()
             .absolute()
             .top(px(6.))
@@ -821,7 +847,7 @@ impl MailWindow {
                     QuickGlyph::Color(c) => color_icon(c, 15., &p).into_any_element(),
                     QuickGlyph::Symbol(name) => icon(name).size(px(14.)).text_color(p.action).into_any_element(),
                 };
-                Button::new(SharedString::from(format!("quick-{action:?}-{}-{}", c.account_id.0, c.id)))
+                Button::new(SharedString::from(format!("quick-{action:?}-{row_key}")))
                     .ghost()
                     .xsmall()
                     .w(px(26.))
@@ -860,7 +886,7 @@ impl MailWindow {
             }
             return;
         }
-        let Some(row) = self.conversations.iter().find(|c| super::ConversationRef::of(c) == *target).cloned() else { return };
+        let Some(row) = self.conversations.iter().find(|c| self.row_ref(c) == *target).cloned() else { return };
         let state = super::list_menu::selection_state([&row], self.labels_for_account(&row.account_id));
         let ids = self.message_ids_in(target);
         match action {
@@ -882,6 +908,7 @@ impl MailWindow {
     /// pieces, so a narrow row wraps between them rather than cutting one off.
     fn invitation_chip(&self, c: &ConversationSummary, inv: &overlook_core::ics::Invitation, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = *cx.palette();
+        let row_key = self.row_ref(c).element_key();
         let event = self.invite_row(&c.account_id, &inv.uid);
         let day = |ts: i64| overlook_core::tz::zoned(ts).strftime("%a %b %-d").to_string();
         let clock = overlook_core::tz::format_clock;
@@ -917,7 +944,7 @@ impl MailWindow {
                         row.push(
                             // Accept is the answer most invitations get, so it leads: semibold in
                             // the action colour. Decline stays quiet.
-                            Button::new(SharedString::from(format!("rsvp-{label}-{}-{}", c.account_id.0, c.id)))
+                            Button::new(SharedString::from(format!("rsvp-{label}-{row_key}")))
                                 .ghost()
                                 .xsmall()
                                 .flex_none()

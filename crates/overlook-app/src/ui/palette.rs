@@ -18,6 +18,7 @@ pub(crate) enum PaletteCommand {
     Account(AccountId),
     Settings(SettingsPage),
     AddCalendarSubscription,
+    ToggleConversations,
 }
 
 #[derive(Clone)]
@@ -105,6 +106,15 @@ impl MailWindow {
             entry("Go to Mail", hint(ShortcutAction::SwitchToMail), PaletteCommand::Module(Module::Mail)),
             entry("Go to Calendar", hint(ShortcutAction::SwitchToCalendar), PaletteCommand::Module(Module::Calendar)),
             entry("Go to Contacts", hint(ShortcutAction::SwitchToContacts), PaletteCommand::Module(Module::Contacts)),
+            entry(
+                if self.prefs.group_by_conversation {
+                    "Show messages separately"
+                } else {
+                    "Group into conversations"
+                },
+                None,
+                PaletteCommand::ToggleConversations,
+            ),
             entry(
                 if self.is_sidebar_collapsed() {
                     "Show navigation sidebar"
@@ -308,6 +318,7 @@ impl MailWindow {
                 self.switch_account(id, window, cx);
             }
             PaletteCommand::Settings(page) => self.open_settings(page, window, cx),
+            PaletteCommand::ToggleConversations => self.toggle_group_by_conversation(window, cx),
             PaletteCommand::AddCalendarSubscription => {
                 if self.is_message_window() {
                     if self.in_main_window(cx, |this, window, cx| {

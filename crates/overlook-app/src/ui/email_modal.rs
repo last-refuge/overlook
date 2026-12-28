@@ -152,7 +152,11 @@ impl MailWindow {
         } else {
             self.view.clone()
         };
-        self.open_message_window(target.account_id, view, MessageTarget::Conversation(target.id), window, cx);
+        let msg_target = match target.message_id {
+            Some(message) => MessageTarget::Message { conversation: target.id, message },
+            None => MessageTarget::Conversation(target.id),
+        };
+        self.open_message_window(target.account_id, view, msg_target, window, cx);
     }
 
     /// Opens an Outbox item in its own native window, or brings an already-open window forward.
@@ -223,6 +227,7 @@ impl MailWindow {
                 .store
                 .messages_in_conversation(&account, id)
                 .is_ok_and(|msgs| !msgs.is_empty()),
+            MessageTarget::Message { message, .. } => self.store.message(message).ok().flatten().is_some(),
             MessageTarget::Outbox(id) => self.store.draft(id).ok().flatten().is_some(),
         };
         if !exists {
@@ -322,7 +327,15 @@ impl MailWindow {
         self.reload(cx);
         match target {
             MessageTarget::Conversation(id) => {
-                let conv = ConversationRef { account_id: self.account.id.clone(), id };
+                let conv = ConversationRef { account_id: self.account.id.clone(), id, message_id: None };
+                self.select_conversation(Some(conv), window, cx);
+            }
+            MessageTarget::Message { conversation, message } => {
+                let conv = ConversationRef {
+                    account_id: self.account.id.clone(),
+                    id: conversation,
+                    message_id: Some(message),
+                };
                 self.select_conversation(Some(conv), window, cx);
             }
             MessageTarget::Outbox(id) => {
