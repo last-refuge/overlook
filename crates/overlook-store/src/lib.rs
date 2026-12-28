@@ -3975,6 +3975,58 @@ mod tests {
     }
 
     #[test]
+    fn ungrouped_mode_splits_threads_and_keeps_sent_replies_out_of_inbox() {
+        let store = Store::open_in_memory().unwrap();
+        seeded(&store);
+        let acct = AccountId::from("acct-1");
+        let owner = "jason@example.com";
+        let conv = ConversationId::from("conv-m1");
+        let mut received_read = message("m3", "Re: Launch creative — final review", "Follow-up question.", &["label-inbox"]);
+        received_read.conversation_id = conv.clone();
+        received_read.date = 1_000_001;
+        received_read.is_read = true;
+        let mut sent_reply = message("m4", "Re: Launch creative — final review", "My reply.", &["label-sent"]);
+        sent_reply.conversation_id = conv.clone();
+        sent_reply.date = 1_000_002;
+        sent_reply.is_read = true;
+        sent_reply.is_outgoing = true;
+        sent_reply.from = Address::named("Jason", owner);
+        store.upsert_messages(&[received_read, sent_reply]).unwrap();
+        let index = store.mail_index(&acct).unwrap();
+
+        let inbox = MailboxView::Kind(LabelKind::Inbox);
+        let sent = MailboxView::Kind(LabelKind::Sent);
+
+        // Grouped mode still folds the Sent reply into the Inbox conversation.
+        let grouped_inbox = index.conversations_including_mode(owner, &inbox, ListFilter::All, None, None, None, true);
+        let grouped_thread = grouped_inbox.iter().find(|c| c.id == conv).unwrap();
+        assert_eq!(grouped_thread.message_count, 3);
+        assert_eq!(grouped_thread.latest_message_id, MessageId::from("m4"));
+        assert_eq!(index.view_count_mode(owner, &inbox, None, true), 2);
+
+        // Ungrouped mode shows each Inbox message independently and excludes the Sent reply.
+        let flat_inbox = index.conversations_including_mode(owner, &inbox, ListFilter::All, None, None, None, false);
+        let flat_ids: Vec<&str> = flat_inbox.iter().map(|c| c.latest_message_id.as_str()).collect();
+        assert_eq!(flat_ids, vec!["m3", "m1", "m2"]);
+        assert!(flat_inbox.iter().all(|c| c.message_count == 1));
+
+        let flat_sent = index.conversations_including_mode(owner, &sent, ListFilter::All, None, None, None, false);
+        let sent_ids: Vec<&str> = flat_sent.iter().map(|c| c.latest_message_id.as_str()).collect();
+        assert_eq!(sent_ids, vec!["m4"]);
+
+        // Unread counts and Mark All as Read match the individual messages in Inbox.
+        assert_eq!(index.view_count_mode(owner, &inbox, None, false), 2);
+        let flat_unread: BTreeSet<MessageId> = index.unread_in_mode(owner, &inbox, false).into_iter().collect();
+        assert_eq!(flat_unread, [MessageId::from("m1"), MessageId::from("m2")].into_iter().collect());
+
+        // Search returns each matching message as its own row when ungrouped.
+        let hits: BTreeSet<MessageId> = [MessageId::from("m1"), MessageId::from("m3"), MessageId::from("m4")].into_iter().collect();
+        let flat_hits = index.conversations_matching_including_mode(&hits, owner, ListFilter::All, None, None, false);
+        let hit_ids: Vec<&str> = flat_hits.iter().map(|c| c.latest_message_id.as_str()).collect();
+        assert_eq!(hit_ids, vec!["m4", "m3", "m1"]);
+    }
+
+    #[test]
     fn a_late_autosave_does_not_unqueue_a_sent_draft() {
         let store = Store::open_in_memory().unwrap();
         seeded(&store);
