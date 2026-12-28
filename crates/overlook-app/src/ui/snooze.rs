@@ -8,6 +8,25 @@ use overlook_core::snooze::{
     default_custom_snooze_inputs, format_snooze_until, parse_custom_snooze, snooze_presets,
 };
 
+/// Picks the row to select after every message belonging to `removed` conversations leaves
+/// the list: the first surviving row after `selected`, else the last surviving row before it.
+fn next_after_conversation_removal(
+    rows: &[ConversationSummary],
+    selected: &ConversationRef,
+    removed: &BTreeSet<(AccountId, ConversationId)>,
+    grouped: bool,
+) -> Option<ConversationRef> {
+    let anchor = rows
+        .iter()
+        .position(|c| ConversationRef::for_summary(c, grouped) == *selected)?;
+    let survives = |c: &&ConversationSummary| !removed.contains(&(c.account_id.clone(), c.id.clone()));
+    rows[anchor + 1..]
+        .iter()
+        .find(survives)
+        .or_else(|| rows[..anchor].iter().rev().find(survives))
+        .map(|c| ConversationRef::for_summary(c, grouped))
+}
+
 pub(crate) struct SnoozeModal {
     pub(super) targets: Vec<ConversationRef>,
     pub(super) heading: String,
@@ -104,7 +123,18 @@ impl MailWindow {
             .selected
             .as_ref()
             .is_some_and(|sel| eligible.iter().any(|t| t.account_id == sel.account_id && t.id == sel.id));
-        let next = affects_selected.then(|| self.removal_neighbour()).flatten();
+        let next = if affects_selected {
+            self.selected.as_ref().and_then(|sel| {
+                next_after_conversation_removal(
+                    &self.conversations,
+                    sel,
+                    &seen,
+                    self.prefs.group_by_conversation,
+                )
+            })
+        } else {
+            None
+        };
         let count = eligible.len();
         for target in eligible {
             if let Some(idx) = self.index_for_mut(&target.account_id) {
@@ -154,7 +184,18 @@ impl MailWindow {
             .selected
             .as_ref()
             .is_some_and(|sel| snoozed.iter().any(|t| t.account_id == sel.account_id && t.id == sel.id));
-        let next = affects_selected.then(|| self.removal_neighbour()).flatten();
+        let next = if affects_selected {
+            self.selected.as_ref().and_then(|sel| {
+                next_after_conversation_removal(
+                    &self.conversations,
+                    sel,
+                    &seen,
+                    self.prefs.group_by_conversation,
+                )
+            })
+        } else {
+            None
+        };
         let count = snoozed.len();
         for target in snoozed {
             if let Some(idx) = self.index_for_mut(&target.account_id) {

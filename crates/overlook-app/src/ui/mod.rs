@@ -3990,21 +3990,7 @@ impl MailWindow {
         if let (Some(acct), false) = (unread_acct, unread.is_empty()) {
             match self.prefs.mark_as_read {
                 MarkAsRead::WhenSelected => self.mark_open_conversation_read(&acct, unread, window, cx),
-                MarkAsRead::AfterDelay => {
-                    self.mark_read_generation += 1;
-                    let generation = self.mark_read_generation;
-                    let selected = self.selected.clone();
-                    let delay = u64::from(self.prefs.mark_as_read_delay_secs.max(1));
-                    cx.spawn_in(window, async move |this, cx| {
-                        cx.background_executor().timer(Duration::from_secs(delay)).await;
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            if this.mark_read_generation == generation && this.selected == selected {
-                                this.mark_open_conversation_read(&acct, unread, window, cx);
-                            }
-                        });
-                    })
-                    .detach();
-                }
+                MarkAsRead::AfterDelay => self.schedule_mark_open_read_after_delay(acct, unread, window, cx),
                 MarkAsRead::Never => {}
             }
         }
@@ -4015,6 +4001,28 @@ impl MailWindow {
             self.schedule_prerender(cx);
         }
         cx.notify();
+    }
+
+    fn schedule_mark_open_read_after_delay(
+        &mut self,
+        account: AccountId,
+        unread: Vec<MessageId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mark_read_generation += 1;
+        let generation = self.mark_read_generation;
+        let selected = self.selected.clone();
+        let delay = u64::from(self.prefs.mark_as_read_delay_secs.max(1));
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(delay)).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.mark_read_generation == generation && this.selected == selected {
+                    this.mark_open_conversation_read(&account, unread, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn mark_open_conversation_read(&mut self, account: &AccountId, unread: Vec<MessageId>, window: &mut Window, cx: &mut Context<Self>) {
@@ -5211,6 +5219,14 @@ impl MailWindow {
             self.fetch_conversation_extras(window, cx);
         }
         self.save_prefs(cx);
+        if !self.is_message_window() && self.prefs.mark_as_read == MarkAsRead::AfterDelay {
+            if let Some(acct) = self.thread.first().map(|m| m.account_id.clone()) {
+                let unread: Vec<MessageId> = self.thread.iter().filter(|m| !m.is_read).map(|m| m.id.clone()).collect();
+                if !unread.is_empty() {
+                    self.schedule_mark_open_read_after_delay(acct, unread, window, cx);
+                }
+            }
+        }
         cx.notify();
     }
 
