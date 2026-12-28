@@ -298,6 +298,17 @@ impl MailWindow {
         }
         let fonts_changed = self.prefs.fonts != prefs.fonts;
         let shortcuts_changed = self.prefs.shortcuts != prefs.shortcuts;
+        let grouping_changed = self.prefs.group_by_conversation != prefs.group_by_conversation;
+        let prev_selected = grouping_changed.then(|| self.selected.clone()).flatten();
+        let prev_msg_id = grouping_changed
+            .then(|| {
+                prev_selected
+                    .as_ref()
+                    .and_then(|s| s.message_id.clone())
+                    .or_else(|| self.thread.last().map(|m| m.id.clone()))
+                    .or_else(|| self.selected_summary().map(|s| s.latest_message_id.clone()))
+            })
+            .flatten();
         self.prefs = prefs;
         self.account_prefs = account_prefs;
         if self.prefs.prefer_plain_text {
@@ -308,6 +319,15 @@ impl MailWindow {
         }
         if shortcuts_changed && crate::ui::current_shortcuts(cx) != self.prefs.shortcuts {
             crate::ui::apply_shortcuts(&self.prefs.shortcuts, cx);
+        }
+        if grouping_changed {
+            self.unread_selection = None;
+            self.marked.clear();
+            self.mark_all_counts_stale();
+            if !self.is_message_window() {
+                self.refresh_mail();
+                self.remap_selection_for_grouping(prev_selected, prev_msg_id, cx);
+            }
         }
         self.prepare_outbox_preview(cx);
         self.prepare_composer_preview(cx);

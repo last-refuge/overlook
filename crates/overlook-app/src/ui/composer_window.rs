@@ -44,6 +44,7 @@ impl WeakWindowOwner {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MessageTarget {
     Conversation(ConversationId),
+    Message { conversation: ConversationId, message: MessageId },
     Outbox(DraftId),
 }
 

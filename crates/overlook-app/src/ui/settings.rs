@@ -1778,6 +1778,16 @@ impl MailWindow {
                 Switch::new("pref-focused").checked(self.focused_enabled).on_click(cx.listener(|this, _checked: &bool, _w, cx| this.toggle_focused_inbox(cx))).into_any_element(),
             ))
             .child(setting_row(
+                "Group into conversations",
+                "Show related messages together as threads in the list and reading pane.",
+                Switch::new("pref-conversations")
+                    .checked(prefs.group_by_conversation)
+                    .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                        this.set_group_by_conversation(*checked, window, cx);
+                    }))
+                    .into_any_element(),
+            ))
+            .child(setting_row(
                 "Sender pictures",
                 "Show initials next to each conversation.",
                 Switch::new("pref-avatars").checked(prefs.show_avatars).on_click(cx.listener(|this, checked: &bool, _w, cx| {
@@ -2540,6 +2550,7 @@ pub(crate) static SETTINGS_INDEX: &[SettingEntry] = &[
     entry(MA, "Layout", "Sidebar accounts", "Show every account’s folders, or only the account you are in.", "sidebar all accounts one at a time folders tree"),
     entry(MA, "Layout", "All Inboxes", "Show a combined inbox across your accounts in the Mail sidebar.", "unified combined all inboxes multi account"),
     entry(MA, "Layout", "Focused Inbox", "Sort the Inbox into Focused and Other.", "other inbox sort"),
+    entry(MA, "Layout", "Group into conversations", "Show related messages together as threads in the list and reading pane.", "thread conversation grouping flat messages"),
     entry(MA, "Layout", "Sender pictures", "Show initials next to each conversation.", "avatars initials photos"),
     entry(MA, "Layout", "Message preview text", "Show the first line of each conversation in the list.", "snippet preview"),
     entry(MA, "Reading", "Mark as read", "When a conversation is opened in the reading pane.", "unread read"),

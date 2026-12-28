@@ -8,6 +8,25 @@ use overlook_core::snooze::{
     default_custom_snooze_inputs, format_snooze_until, parse_custom_snooze, snooze_presets,
 };
 
+/// Picks the row to select after every message belonging to `removed` conversations leaves
+/// the list: the first surviving row after `selected`, else the last surviving row before it.
+fn next_after_conversation_removal(
+    rows: &[ConversationSummary],
+    selected: &ConversationRef,
+    removed: &BTreeSet<(AccountId, ConversationId)>,
+    grouped: bool,
+) -> Option<ConversationRef> {
+    let anchor = rows
+        .iter()
+        .position(|c| ConversationRef::for_summary(c, grouped) == *selected)?;
+    let survives = |c: &&ConversationSummary| !removed.contains(&(c.account_id.clone(), c.id.clone()));
+    rows[anchor + 1..]
+        .iter()
+        .find(survives)
+        .or_else(|| rows[..anchor].iter().rev().find(survives))
+        .map(|c| ConversationRef::for_summary(c, grouped))
+}
+
 pub(crate) struct SnoozeModal {
     pub(super) targets: Vec<ConversationRef>,
     pub(super) heading: String,
@@ -35,7 +54,7 @@ impl MailWindow {
         if !targets.is_empty() {
             return targets;
         }
-        self.active_summary().map(|s| vec![ConversationRef::of(&s)]).unwrap_or_default()
+        self.active_summary().map(|s| vec![self.row_ref(&s)]).unwrap_or_default()
     }
 
     /// Opens the Snooze picker for the currently selected conversation(s).
@@ -91,9 +110,11 @@ impl MailWindow {
             );
             return;
         }
+        let mut seen: BTreeSet<(AccountId, ConversationId)> = BTreeSet::new();
         let eligible: Vec<ConversationRef> = targets
             .into_iter()
             .filter(|t| self.can_snooze_account(&t.account_id))
+            .filter(|t| seen.insert((t.account_id.clone(), t.id.clone())))
             .collect();
         if eligible.is_empty() {
             return;
@@ -101,8 +122,19 @@ impl MailWindow {
         let affects_selected = self
             .selected
             .as_ref()
-            .is_some_and(|sel| eligible.contains(sel));
-        let next = affects_selected.then(|| self.removal_neighbour()).flatten();
+            .is_some_and(|sel| eligible.iter().any(|t| t.account_id == sel.account_id && t.id == sel.id));
+        let next = if affects_selected {
+            self.selected.as_ref().and_then(|sel| {
+                next_after_conversation_removal(
+                    &self.conversations,
+                    sel,
+                    &seen,
+                    self.prefs.group_by_conversation,
+                )
+            })
+        } else {
+            None
+        };
         let count = eligible.len();
         for target in eligible {
             if let Some(idx) = self.index_for_mut(&target.account_id) {
@@ -139,9 +171,11 @@ impl MailWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut seen: BTreeSet<(AccountId, ConversationId)> = BTreeSet::new();
         let snoozed: Vec<ConversationRef> = targets
             .into_iter()
             .filter(|t| self.snoozed_until(t).is_some())
+            .filter(|t| seen.insert((t.account_id.clone(), t.id.clone())))
             .collect();
         if snoozed.is_empty() {
             return;
@@ -149,8 +183,19 @@ impl MailWindow {
         let affects_selected = self
             .selected
             .as_ref()
-            .is_some_and(|sel| snoozed.contains(sel));
-        let next = affects_selected.then(|| self.removal_neighbour()).flatten();
+            .is_some_and(|sel| snoozed.iter().any(|t| t.account_id == sel.account_id && t.id == sel.id));
+        let next = if affects_selected {
+            self.selected.as_ref().and_then(|sel| {
+                next_after_conversation_removal(
+                    &self.conversations,
+                    sel,
+                    &seen,
+                    self.prefs.group_by_conversation,
+                )
+            })
+        } else {
+            None
+        };
         let count = snoozed.len();
         for target in snoozed {
             if let Some(idx) = self.index_for_mut(&target.account_id) {
@@ -241,13 +286,21 @@ impl MailWindow {
         let heading = if eligible.len() == 1 {
             self.conversations
                 .iter()
-                .find(|c| ConversationRef::of(c) == eligible[0])
+                .find(|c| self.row_ref(c) == eligible[0])
                 .map(|c| c.subject.clone())
                 .or_else(|| self.active_summary().map(|s| s.subject))
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "(No subject)".to_owned())
         } else {
-            format!("{} conversations", eligible.len())
+            let mut convs: BTreeSet<(&AccountId, &ConversationId)> = BTreeSet::new();
+            for t in &eligible {
+                convs.insert((&t.account_id, &t.id));
+            }
+            if !self.prefs.group_by_conversation && convs.len() == eligible.len() {
+                format!("{} messages", eligible.len())
+            } else {
+                format!("{} conversations", convs.len())
+            }
         };
         let (default_date, default_time) = default_custom_snooze_inputs(
             now(),
@@ -362,7 +415,7 @@ impl MailWindow {
         let wake_at = summary.snoozed_until?;
         let p = *cx.palette();
         let until = format_snooze_until(wake_at, now(), &self.time_zone);
-        let conv_ref = ConversationRef::of(summary);
+        let conv_ref = self.row_ref(summary);
         let change_ref = conv_ref.clone();
         let cancel_ref = conv_ref;
         Some(
@@ -775,8 +828,8 @@ mod tests {
         let idx_b = store.mail_index(&b.id).unwrap();
 
         // Sidebar counts: A has 0 Inbox unread and 1 Snoozed; B still has 1 Inbox unread and 0 Snoozed.
-        let counts_a = sidebar_counts(&idx_a, &a.email, false);
-        let counts_b = sidebar_counts(&idx_b, &b.email, false);
+        let counts_a = sidebar_counts(&idx_a, &a.email, false, true);
+        let counts_b = sidebar_counts(&idx_b, &b.email, false, true);
         assert_eq!(counts_a.get(&MailboxView::Kind(LabelKind::Inbox)).copied(), Some(0));
         assert_eq!(counts_a.get(&MailboxView::Kind(LabelKind::Snoozed)).copied(), Some(1));
         assert_eq!(counts_b.get(&MailboxView::Kind(LabelKind::Inbox)).copied(), Some(1));

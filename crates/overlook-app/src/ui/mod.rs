@@ -263,17 +263,37 @@ pub enum OnlineSearch {
     Failed(String),
 }
 
-/// Uniquely identifies a conversation together with its owning account, so threads stay
-/// attached to their account in combined views even if similar mail appears in multiple accounts.
+/// Uniquely identifies a conversation or single message row together with its owning account,
+/// so rows stay distinct in combined and ungrouped views.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ConversationRef {
     pub account_id: AccountId,
     pub id: ConversationId,
+    /// Set when conversation grouping is off so individual messages in the same thread
+    /// have distinct row identities and single-message reader/action behavior.
+    pub message_id: Option<MessageId>,
 }
 
 impl ConversationRef {
+    #[cfg(test)]
     pub(crate) fn of(summary: &ConversationSummary) -> Self {
-        Self { account_id: summary.account_id.clone(), id: summary.id.clone() }
+        Self::for_summary(summary, true)
+    }
+
+    pub(crate) fn for_summary(summary: &ConversationSummary, grouped: bool) -> Self {
+        Self {
+            account_id: summary.account_id.clone(),
+            id: summary.id.clone(),
+            message_id: (!grouped).then(|| summary.latest_message_id.clone()),
+        }
+    }
+
+    /// Unique GPUI element key segment for list rows and per-row controls.
+    pub(crate) fn element_key(&self) -> String {
+        match &self.message_id {
+            Some(mid) => format!("{}-{}", self.account_id.0, mid.0),
+            None => format!("{}-{}", self.account_id.0, self.id.0),
+        }
     }
 }
 
@@ -302,6 +322,7 @@ pub(crate) fn combine_inbox_conversations(per_account: impl IntoIterator<Item = 
             .cmp(&a.latest)
             .then_with(|| a.account_id.cmp(&b.account_id))
             .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.latest_message_id.cmp(&b.latest_message_id))
     });
     combined
 }
@@ -318,14 +339,14 @@ pub enum DraggedMail {
 
 /// The sidebar badges of one account, from its index. Every window and every account uses
 /// this, so the same mailbox shows the same numbers wherever it appears.
-pub(crate) fn sidebar_counts(index: &MailIndex, owner: &str, focused_enabled: bool) -> HashMap<MailboxView, usize> {
+pub(crate) fn sidebar_counts(index: &MailIndex, owner: &str, focused_enabled: bool, grouped: bool) -> HashMap<MailboxView, usize> {
     let mut counts = HashMap::new();
     for view in [MailboxView::Kind(LabelKind::Inbox), MailboxView::Kind(LabelKind::Starred), MailboxView::Kind(LabelKind::Snoozed)]
         .into_iter()
         .chain(index.labels().iter().filter(|l| l.kind == LabelKind::User).map(|l| MailboxView::Label(l.id.clone())))
     {
         let focus = if view == MailboxView::Kind(LabelKind::Inbox) && focused_enabled { Some(FocusTab::Focused) } else { None };
-        let n = index.view_count(owner, &view, focus);
+        let n = index.view_count_mode(owner, &view, focus, grouped);
         counts.insert(view, n);
     }
     counts
@@ -412,6 +433,7 @@ struct RowsKey {
     filter: ListFilter,
     inbox_tab: Option<FocusTab>,
     searching: bool,
+    grouped: bool,
     /// Today, because the day groups ("Today", "Yesterday") move at midnight.
     today: i64,
     time_zone_revision: u64,
@@ -1504,7 +1526,7 @@ impl MailWindow {
         let _ = this.store.wake_due_snoozes(now());
         this.reload(cx);
         if this.selected.is_none() {
-            if let Some(first) = this.conversations.first().map(ConversationRef::of) {
+            if let Some(first) = this.conversations.first().map(|c| this.row_ref(c)) {
                 this.set_selected(Some(first));
                 this.load_thread(cx);
             }
@@ -1815,8 +1837,8 @@ impl MailWindow {
         for acct in others {
             self.rebuild_other_account_index(acct, cx);
         }
-        if self.selected.is_none() || !self.conversations.iter().any(|c| Some(ConversationRef::of(c)) == self.selected) {
-            self.set_selected(self.conversations.first().map(ConversationRef::of));
+        if self.selected.is_none() || !self.conversations.iter().any(|c| Some(self.row_ref(c)) == self.selected) {
+            self.set_selected(self.conversations.first().map(|c| self.row_ref(c)));
             self.marked.clear();
             self.expanded.clear();
             self.header_expanded.clear();
@@ -1891,7 +1913,7 @@ impl MailWindow {
                 if a.id == self.account.id {
                     self.counts.get(&inbox).copied().unwrap_or(0)
                 } else if let Some(idx) = self.other_indexes.get(&a.id) {
-                    idx.view_count(&a.email, &inbox, focus)
+                    idx.view_count_mode(&a.email, &inbox, focus, self.prefs.group_by_conversation)
                 } else {
                     self.account_counts.get(&a.id).and_then(|c| c.get(&inbox)).copied().unwrap_or(0)
                 }
@@ -1968,10 +1990,26 @@ impl MailWindow {
         }
     }
 
+    pub(crate) fn row_ref(&self, summary: &ConversationSummary) -> ConversationRef {
+        ConversationRef::for_summary(summary, self.prefs.group_by_conversation)
+    }
+
     pub(crate) fn message_ids_in(&self, target: &ConversationRef) -> Vec<MessageId> {
-        self.index_for(&target.account_id)
-            .map(|idx| idx.message_ids_in(&target.id))
-            .unwrap_or_default()
+        let Some(idx) = self.index_for(&target.account_id) else { return Vec::new() };
+        if let Some(mid) = &target.message_id {
+            return idx.message(mid).map(|_| vec![mid.clone()]).unwrap_or_default();
+        }
+        idx.message_ids_in(&target.id)
+    }
+
+    pub(crate) fn visible_message_ids_in(&self, target: &ConversationRef, view: &MailboxView) -> Vec<MessageId> {
+        let Some(idx) = self.index_for(&target.account_id) else { return Vec::new() };
+        let visible = idx.visible_message_ids_in(&target.id, view);
+        if let Some(mid) = &target.message_id {
+            visible.into_iter().filter(|id| id == mid).collect()
+        } else {
+            visible
+        }
     }
 
     pub(crate) fn is_sample(&self, account: &AccountId) -> bool {
@@ -2117,7 +2155,7 @@ impl MailWindow {
         }
         self.reload(cx);
         self.refresh_other_contacts(cx);
-        self.set_selected(self.conversations.first().map(ConversationRef::of));
+        self.set_selected(self.conversations.first().map(|c| self.row_ref(c)));
         self.marked.clear();
         self.load_thread(cx);
         self.focus_current_module(window, cx);
@@ -2776,21 +2814,26 @@ impl MailWindow {
         self.labels = self.mail_index.labels().to_vec();
         let focus = self.inbox_focus();
         let searching = self.has_active_search();
+        let grouped = self.prefs.group_by_conversation;
         self.conversations = if searching {
             self.search_results()
         } else if self.all_inboxes_active() {
             let inbox = MailboxView::Kind(LabelKind::Inbox);
             let mut per_account = Vec::with_capacity(self.accounts.len());
             for a in &self.accounts {
-                let open = self.unread_selection.as_ref().filter(|s| s.account_id == a.id).map(|s| &s.id);
+                let open_sel = self.unread_selection.as_ref().filter(|s| s.account_id == a.id);
+                let open = open_sel.map(|s| &s.id);
+                let open_msg = open_sel.and_then(|s| s.message_id.as_ref());
                 if let Some(idx) = self.index_for(&a.id) {
-                    per_account.push(idx.conversations_including(&a.email, &inbox, self.filter, focus, open));
+                    per_account.push(idx.conversations_including_mode(&a.email, &inbox, self.filter, focus, open, open_msg, grouped));
                 }
             }
             combine_inbox_conversations(per_account)
         } else {
-            let open = self.unread_selection.as_ref().filter(|s| s.account_id == acct).map(|s| &s.id);
-            self.mail_index.conversations_including(&owner, &self.view, self.filter, focus, open)
+            let open_sel = self.unread_selection.as_ref().filter(|s| s.account_id == acct);
+            let open = open_sel.map(|s| &s.id);
+            let open_msg = open_sel.and_then(|s| s.message_id.as_ref());
+            self.mail_index.conversations_including_mode(&owner, &self.view, self.filter, focus, open, open_msg, grouped)
         };
         self.rows_unread.set(self.conversations.iter().filter(|c| c.is_unread()).count());
         self.list_data_generation += 1;
@@ -2804,27 +2847,27 @@ impl MailWindow {
         } else {
             String::new()
         };
-        self.counts = sidebar_counts(&self.mail_index, &owner, self.focused_enabled);
+        self.counts = sidebar_counts(&self.mail_index, &owner, self.focused_enabled, grouped);
         self.other_unread = if self.focused_enabled {
             if self.all_inboxes_active() {
                 let inbox = MailboxView::Kind(LabelKind::Inbox);
                 self.accounts
                     .iter()
-                    .filter_map(|a| self.index_for(&a.id).map(|idx| idx.view_count(&a.email, &inbox, Some(FocusTab::Other))))
+                    .filter_map(|a| self.index_for(&a.id).map(|idx| idx.view_count_mode(&a.email, &inbox, Some(FocusTab::Other), grouped)))
                     .sum()
             } else {
-                self.mail_index.view_count(&owner, &MailboxView::Kind(LabelKind::Inbox), Some(FocusTab::Other))
+                self.mail_index.view_count_mode(&owner, &MailboxView::Kind(LabelKind::Inbox), Some(FocusTab::Other), grouped)
             }
         } else {
             0
         };
         self.refresh_invite_events(false);
         if !self.marked.is_empty() {
-            let shown: HashSet<ConversationRef> = self.conversations.iter().map(ConversationRef::of).collect();
+            let shown: HashSet<ConversationRef> = self.conversations.iter().map(|c| self.row_ref(c)).collect();
             self.marked.retain(|id| shown.contains(id));
         }
         if let Some(sel) = self.selected.clone() {
-            let row = self.conversations.iter().find(|c| ConversationRef::of(c) == sel);
+            let row = self.conversations.iter().find(|c| self.row_ref(c) == sel);
             if row.is_none_or(ConversationSummary::is_unread) {
                 self.unread_selection = None;
             }
@@ -2924,10 +2967,14 @@ impl MailWindow {
 
     fn load_thread(&mut self, cx: &mut Context<Self>) {
         let (thread_acct, thread) = match &self.selected {
-            Some(sel) => (
-                Some(sel.account_id.clone()),
-                self.store.messages_in_conversation(&sel.account_id, &sel.id).unwrap_or_default(),
-            ),
+            Some(sel) => {
+                let msgs = if let Some(msg_id) = &sel.message_id {
+                    self.store.message(msg_id).ok().flatten().into_iter().collect()
+                } else {
+                    self.store.messages_in_conversation(&sel.account_id, &sel.id).unwrap_or_default()
+                };
+                (Some(sel.account_id.clone()), msgs)
+            }
             None => (None, Vec::new()),
         };
         let history_changed = thread.len() != self.thread.len() || thread.iter().zip(&self.thread).any(|(a, b)| a.id != b.id || a.subject != b.subject || a.body != b.body);
@@ -3125,19 +3172,24 @@ impl MailWindow {
         if *gen != self.search_generation {
             return self.conversations.clone();
         }
+        let grouped = self.prefs.group_by_conversation;
         if self.all_inboxes_active() {
             let mut per_account = Vec::with_capacity(self.accounts.len());
             for a in &self.accounts {
                 let Some(hit_set) = hits_by_account.get(&a.id).filter(|s| !s.is_empty()) else { continue };
                 let Some(idx) = self.index_for(&a.id) else { continue };
-                let open = self.unread_selection.as_ref().filter(|s| s.account_id == a.id).map(|s| &s.id);
-                per_account.push(idx.conversations_matching_including(hit_set, &a.email, self.filter, open));
+                let open_sel = self.unread_selection.as_ref().filter(|s| s.account_id == a.id);
+                let open = open_sel.map(|s| &s.id);
+                let open_msg = open_sel.and_then(|s| s.message_id.as_ref());
+                per_account.push(idx.conversations_matching_including_mode(hit_set, &a.email, self.filter, open, open_msg, grouped));
             }
             combine_inbox_conversations(per_account)
         } else {
             let Some(hit_set) = hits_by_account.get(&self.account.id) else { return Vec::new() };
-            let open = self.unread_selection.as_ref().filter(|s| s.account_id == self.account.id).map(|s| &s.id);
-            self.mail_index.conversations_matching_including(hit_set, &self.account.email, self.filter, open)
+            let open_sel = self.unread_selection.as_ref().filter(|s| s.account_id == self.account.id);
+            let open = open_sel.map(|s| &s.id);
+            let open_msg = open_sel.and_then(|s| s.message_id.as_ref());
+            self.mail_index.conversations_matching_including_mode(hit_set, &self.account.email, self.filter, open, open_msg, grouped)
         }
     }
 
@@ -3152,8 +3204,8 @@ impl MailWindow {
         }
         self.inbox_tab = tab;
         self.refresh_mail();
-        if !self.conversations.iter().any(|c| Some(ConversationRef::of(c)) == self.selected) {
-            self.set_selected(self.conversations.first().map(ConversationRef::of));
+        if !self.conversations.iter().any(|c| Some(self.row_ref(c)) == self.selected) {
+            self.set_selected(self.conversations.first().map(|c| self.row_ref(c)));
             self.marked.clear();
             self.expanded.clear();
             self.header_expanded.clear();
@@ -3196,7 +3248,14 @@ impl MailWindow {
         }
         let view = if self.all_inboxes_active() { MailboxView::Kind(LabelKind::Inbox) } else { self.view.clone() };
         let sender = if always {
-            self.index_for(&acct).and_then(|idx| idx.focus_sender(&conversation.id, &view).cloned())
+            if let Some(mid) = &conversation.message_id {
+                self.index_for(&acct)
+                    .and_then(|idx| idx.message(mid))
+                    .filter(|m| !m.is_outgoing)
+                    .map(|m| m.from.clone())
+            } else {
+                self.index_for(&acct).and_then(|idx| idx.focus_sender(&conversation.id, &view).cloned())
+            }
         } else {
             None
         };
@@ -3655,7 +3714,7 @@ impl MailWindow {
 
     fn selected_summary(&self) -> Option<&ConversationSummary> {
         let sel = self.selected.as_ref()?;
-        self.conversations.iter().find(|c| ConversationRef::of(c) == *sel)
+        self.conversations.iter().find(|c| self.row_ref(c) == *sel)
     }
 
     /// Summary of the open conversation, falling back to `self.thread` when the
@@ -3706,8 +3765,8 @@ impl MailWindow {
             }
             self.refresh_mail();
         }
-        if self.selected.is_none() || !self.conversations.iter().any(|c| Some(ConversationRef::of(c)) == self.selected) {
-            self.set_selected(self.conversations.first().map(ConversationRef::of));
+        if self.selected.is_none() || !self.conversations.iter().any(|c| Some(self.row_ref(c)) == self.selected) {
+            self.set_selected(self.conversations.first().map(|c| self.row_ref(c)));
             self.marked.clear();
             self.expanded.clear();
             self.header_expanded.clear();
@@ -3793,7 +3852,7 @@ impl MailWindow {
                 this.local_search_coverage = coverage;
                 this.refresh_mail();
                 if this.has_active_search() && this.selected_summary().is_none() {
-                    this.set_selected(this.conversations.first().map(ConversationRef::of));
+                    this.set_selected(this.conversations.first().map(|c| this.row_ref(c)));
                     this.marked.clear();
                     this.load_thread(cx);
                     this.fetch_conversation_extras(window, cx);
@@ -3931,21 +3990,7 @@ impl MailWindow {
         if let (Some(acct), false) = (unread_acct, unread.is_empty()) {
             match self.prefs.mark_as_read {
                 MarkAsRead::WhenSelected => self.mark_open_conversation_read(&acct, unread, window, cx),
-                MarkAsRead::AfterDelay => {
-                    self.mark_read_generation += 1;
-                    let generation = self.mark_read_generation;
-                    let selected = self.selected.clone();
-                    let delay = u64::from(self.prefs.mark_as_read_delay_secs.max(1));
-                    cx.spawn_in(window, async move |this, cx| {
-                        cx.background_executor().timer(Duration::from_secs(delay)).await;
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            if this.mark_read_generation == generation && this.selected == selected {
-                                this.mark_open_conversation_read(&acct, unread, window, cx);
-                            }
-                        });
-                    })
-                    .detach();
-                }
+                MarkAsRead::AfterDelay => self.schedule_mark_open_read_after_delay(acct, unread, window, cx),
                 MarkAsRead::Never => {}
             }
         }
@@ -3956,6 +4001,28 @@ impl MailWindow {
             self.schedule_prerender(cx);
         }
         cx.notify();
+    }
+
+    fn schedule_mark_open_read_after_delay(
+        &mut self,
+        account: AccountId,
+        unread: Vec<MessageId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mark_read_generation += 1;
+        let generation = self.mark_read_generation;
+        let selected = self.selected.clone();
+        let delay = u64::from(self.prefs.mark_as_read_delay_secs.max(1));
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(delay)).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.mark_read_generation == generation && this.selected == selected {
+                    this.mark_open_conversation_read(&account, unread, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn mark_open_conversation_read(&mut self, account: &AccountId, unread: Vec<MessageId>, window: &mut Window, cx: &mut Context<Self>) {
@@ -3976,7 +4043,7 @@ impl MailWindow {
         if self.prefs.remote_images == RemoteImages::Allow || self.reading_plain_text() {
             return;
         }
-        let Some(i) = self.selected.as_ref().and_then(|sel| self.conversations.iter().position(|c| ConversationRef::of(c) == *sel)) else { return };
+        let Some(i) = self.selected.as_ref().and_then(|sel| self.conversations.iter().position(|c| self.row_ref(c) == *sel)) else { return };
         let ids: Vec<MessageId> = [Some(i + 1), i.checked_sub(1)]
             .into_iter()
             .flatten()
@@ -4063,14 +4130,14 @@ impl MailWindow {
         if self.conversations.is_empty() {
             return;
         }
-        let current = self.selected.as_ref().and_then(|sel| self.conversations.iter().position(|c| ConversationRef::of(c) == *sel));
+        let current = self.selected.as_ref().and_then(|sel| self.conversations.iter().position(|c| self.row_ref(c) == *sel));
         let next = match current {
             Some(i) => (i as i32 + delta).clamp(0, self.conversations.len() as i32 - 1) as usize,
             None => 0,
         };
-        let target = ConversationRef::of(&self.conversations[next]);
+        let target = self.row_ref(&self.conversations[next]);
         // Reveal the target before opening it, while the old row positions still apply.
-        let ix = self.shown_rows.borrow().iter().position(|r| matches!(r, ListRow::Conversation(c) if ConversationRef::of(c) == target));
+        let ix = self.shown_rows.borrow().iter().position(|r| matches!(r, ListRow::Conversation(c) if self.row_ref(c) == target));
         if let Some(ix) = ix {
             self.list_state.scroll_to_reveal_item(ix);
         }
@@ -4306,14 +4373,14 @@ impl MailWindow {
         if self.marked.is_empty() {
             return self.selected.iter().cloned().collect();
         }
-        self.target_rows().map(ConversationRef::of).collect()
+        self.target_rows().map(|c| self.row_ref(c)).collect()
     }
 
     /// The summaries of the target rows, in list order. Membership is a set lookup, so a
     /// Select All over a long list stays linear (the toolbar asks several times a frame).
     fn target_rows(&self) -> impl Iterator<Item = &ConversationSummary> + '_ {
         self.conversations.iter().filter(move |c| {
-            let key = ConversationRef::of(c);
+            let key = self.row_ref(c);
             if self.marked.is_empty() {
                 self.selected.as_ref() == Some(&key)
             } else {
@@ -4418,7 +4485,7 @@ impl MailWindow {
     }
 
     fn position_of(&self, id: &ConversationRef) -> Option<usize> {
-        self.conversations.iter().position(|c| ConversationRef::of(c) == *id)
+        self.conversations.iter().position(|c| self.row_ref(c) == *id)
     }
 
     /// Ctrl-click: adds or removes a row. The anchor follows if it was removed, and a set
@@ -4434,7 +4501,7 @@ impl MailWindow {
         }
         let anchor_marked = self.selected.as_ref().is_some_and(|s| self.marked.contains(s));
         if !anchor_marked {
-            let newest = self.conversations.iter().map(ConversationRef::of).find(|c| self.marked.contains(c));
+            let newest = self.conversations.iter().map(|c| self.row_ref(c)).find(|c| self.marked.contains(c));
             self.select_quietly(newest, true, window, cx);
         }
         if self.marked.len() == 1 {
@@ -4455,7 +4522,7 @@ impl MailWindow {
 
     fn mark_range(&mut self, anchor: usize, end: usize) {
         let (lo, hi) = (anchor.min(end), anchor.max(end));
-        self.marked = self.conversations[lo..=hi].iter().map(ConversationRef::of).collect();
+        self.marked = self.conversations[lo..=hi].iter().map(|c| self.row_ref(c)).collect();
         if self.marked.len() == 1 {
             self.marked.clear();
         }
@@ -4475,8 +4542,8 @@ impl MailWindow {
         let end = if hi > anchor { hi } else { lo };
         let next = (end as i32 + delta).clamp(0, self.conversations.len() as i32 - 1) as usize;
         self.mark_range(anchor, next);
-        let target = ConversationRef::of(&self.conversations[next]);
-        let ix = self.shown_rows.borrow().iter().position(|r| matches!(r, ListRow::Conversation(c) if ConversationRef::of(c) == target));
+        let target = self.row_ref(&self.conversations[next]);
+        let ix = self.shown_rows.borrow().iter().position(|r| matches!(r, ListRow::Conversation(c) if self.row_ref(c) == target));
         if let Some(ix) = ix {
             self.list_state.scroll_to_reveal_item(ix);
         }
@@ -4488,9 +4555,9 @@ impl MailWindow {
             return;
         }
         if self.selected.as_ref().and_then(|s| self.position_of(s)).is_none() {
-            self.select_quietly(self.conversations.first().map(ConversationRef::of), true, window, cx);
+            self.select_quietly(self.conversations.first().map(|c| self.row_ref(c)), true, window, cx);
         }
-        self.marked = self.conversations.iter().map(ConversationRef::of).collect();
+        self.marked = self.conversations.iter().map(|c| self.row_ref(c)).collect();
         cx.notify();
     }
 
@@ -4502,7 +4569,7 @@ impl MailWindow {
         self.conversations
             .get(hi + 1)
             .or_else(|| if lo > 0 { self.conversations.get(lo - 1) } else { None })
-            .map(ConversationRef::of)
+            .map(|c| self.row_ref(c))
     }
 
     /// The row to land on once the target rows are gone.
@@ -4655,7 +4722,7 @@ impl MailWindow {
             if !ids.is_empty() {
                 by_account.entry(c.account_id.clone()).or_default().extend(ids);
             }
-            if let Some(row) = self.conversations.iter().find(|row| ConversationRef::of(row) == *c) {
+            if let Some(row) = self.conversations.iter().find(|row| self.row_ref(row) == *c) {
                 latest_by_account.entry(c.account_id.clone()).or_default().push(row.latest_message_id.clone());
             }
         }
@@ -4794,8 +4861,8 @@ impl MailWindow {
             // A bulk action is over: whatever is left is a plain selection again.
             self.marked.clear();
         }
-        if self.selected.is_none() || !self.conversations.iter().any(|c| Some(ConversationRef::of(c)) == self.selected) {
-            let next = next.filter(|target| self.conversations.iter().any(|c| ConversationRef::of(c) == *target));
+        if self.selected.is_none() || !self.conversations.iter().any(|c| Some(self.row_ref(c)) == self.selected) {
+            let next = next.filter(|target| self.conversations.iter().any(|c| self.row_ref(c) == *target));
             self.select_conversation(next, window, cx);
         }
     }
@@ -4817,21 +4884,31 @@ impl MailWindow {
         }
     }
 
-    /// Stars or unstars whole conversations: starring marks each one's newest message,
-    /// unstarring clears every starred message in it, so none stays in Starred (#39).
+    /// Stars or unstars conversations or individual messages (when conversation grouping is off).
+    /// Starring a whole conversation marks its newest message; unstarring clears every starred
+    /// message in it, so none stays in Starred (#39).
     pub(crate) fn star_conversations(&mut self, conversations: Vec<ConversationRef>, starred: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let mut by_account: std::collections::BTreeMap<AccountId, Vec<ConversationId>> = std::collections::BTreeMap::new();
+        let mut convs_by_account: std::collections::BTreeMap<AccountId, Vec<ConversationId>> = std::collections::BTreeMap::new();
+        let mut msgs_by_account: std::collections::BTreeMap<AccountId, BTreeSet<MessageId>> = std::collections::BTreeMap::new();
+        let mut accounts: BTreeSet<AccountId> = BTreeSet::new();
         for c in conversations {
-            by_account.entry(c.account_id).or_default().push(c.id);
+            accounts.insert(c.account_id.clone());
+            if let Some(mid) = c.message_id {
+                msgs_by_account.entry(c.account_id).or_default().insert(mid);
+            } else {
+                convs_by_account.entry(c.account_id).or_default().push(c.id);
+            }
         }
         let view = self.star_view();
-        for (acct, convs) in by_account {
-            let ids = self
-                .index_for(&acct)
-                .map(|idx| idx.star_targets(&convs, &view, starred))
-                .unwrap_or_default();
+        for acct in accounts {
+            let mut ids = msgs_by_account.remove(&acct).unwrap_or_default();
+            if let Some(convs) = convs_by_account.remove(&acct) {
+                if let Some(idx) = self.index_for(&acct) {
+                    ids.extend(idx.star_targets(&convs, &view, starred));
+                }
+            }
             if !ids.is_empty() {
-                self.set_starred_for(acct, ids, starred, window, cx);
+                self.set_starred_for(acct, ids.into_iter().collect(), starred, window, cx);
             }
         }
     }
@@ -4973,9 +5050,32 @@ impl MailWindow {
         if let Ok(Some(draft)) = self.store.draft(&id) {
             if draft.state != DraftState::Editing { return; }
             if let Some(conv) = draft.conversation_id.clone() {
-                let target = ConversationRef { account_id: draft.account_id.clone(), id: conv };
-                // Show the conversation being replied to, if it is in this view.
-                if self.conversations.iter().any(|c| ConversationRef::of(c) == target) {
+                let target = if self.prefs.group_by_conversation {
+                    Some(ConversationRef {
+                        account_id: draft.account_id.clone(),
+                        id: conv,
+                        message_id: None,
+                    })
+                    .filter(|t| self.conversations.iter().any(|c| self.row_ref(c) == *t))
+                } else {
+                    draft
+                        .in_reply_to
+                        .as_ref()
+                        .map(|mid| ConversationRef {
+                            account_id: draft.account_id.clone(),
+                            id: conv.clone(),
+                            message_id: Some(mid.clone()),
+                        })
+                        .filter(|t| self.conversations.iter().any(|c| self.row_ref(c) == *t))
+                        .or_else(|| {
+                            self.conversations
+                                .iter()
+                                .find(|c| c.account_id == draft.account_id && c.id == conv)
+                                .map(|c| self.row_ref(c))
+                        })
+                };
+                // Show the conversation or message being replied to, if it is in this view.
+                if let Some(target) = target {
                     self.set_selected(Some(target));
                     self.marked.clear();
                     self.load_thread(cx);
@@ -5059,6 +5159,79 @@ impl MailWindow {
         };
         self.save_setting("density", &self.density);
         cx.notify();
+    }
+
+    pub(crate) fn remap_selection_for_grouping(
+        &mut self,
+        prev_selected: Option<ConversationRef>,
+        prev_msg_id: Option<MessageId>,
+        cx: &mut Context<Self>,
+    ) {
+        let grouped = self.prefs.group_by_conversation;
+        let candidate = prev_selected.and_then(|prev| {
+            if grouped {
+                let c = ConversationRef {
+                    account_id: prev.account_id,
+                    id: prev.id,
+                    message_id: None,
+                };
+                self.conversations.iter().any(|row| self.row_ref(row) == c).then_some(c)
+            } else {
+                prev_msg_id
+                    .map(|mid| ConversationRef {
+                        account_id: prev.account_id.clone(),
+                        id: prev.id.clone(),
+                        message_id: Some(mid),
+                    })
+                    .filter(|c| self.conversations.iter().any(|row| self.row_ref(row) == *c))
+                    .or_else(|| {
+                        self.conversations
+                            .iter()
+                            .find(|row| row.account_id == prev.account_id && row.id == prev.id)
+                            .map(|row| self.row_ref(row))
+                    })
+            }
+        });
+        let next = candidate.or_else(|| self.conversations.first().map(|c| self.row_ref(c)));
+        self.set_selected(next);
+        self.load_thread(cx);
+    }
+
+    pub(crate) fn set_group_by_conversation(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prefs.group_by_conversation == enabled {
+            return;
+        }
+        let prev_selected = self.selected.clone();
+        let prev_msg_id = prev_selected
+            .as_ref()
+            .and_then(|s| s.message_id.clone())
+            .or_else(|| self.thread.last().map(|m| m.id.clone()))
+            .or_else(|| self.selected_summary().map(|s| s.latest_message_id.clone()));
+        self.prefs.group_by_conversation = enabled;
+        self.unread_selection = None;
+        self.marked.clear();
+        self.expanded.clear();
+        self.header_expanded.clear();
+        self.mark_all_counts_stale();
+        if !self.is_message_window() {
+            self.refresh_mail();
+            self.remap_selection_for_grouping(prev_selected, prev_msg_id, cx);
+            self.fetch_conversation_extras(window, cx);
+        }
+        self.save_prefs(cx);
+        if !self.is_message_window() && self.prefs.mark_as_read == MarkAsRead::AfterDelay {
+            if let Some(acct) = self.thread.first().map(|m| m.account_id.clone()) {
+                let unread: Vec<MessageId> = self.thread.iter().filter(|m| !m.is_read).map(|m| m.id.clone()).collect();
+                if !unread.is_empty() {
+                    self.schedule_mark_open_read_after_delay(acct, unread, window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_group_by_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_group_by_conversation(!self.prefs.group_by_conversation, window, cx);
     }
 
     fn set_reading_pane(&mut self, placement: ReadingPane, cx: &mut Context<Self>) {
@@ -5573,6 +5746,11 @@ impl MailWindow {
     }
     fn on_toggle_star(&mut self, _: &ToggleStar, window: &mut Window, cx: &mut Context<Self>) {
         if self.marked.is_empty() && !self.thread.is_empty() {
+            if self.selected.as_ref().and_then(|s| s.message_id.as_ref()).is_some() {
+                let m = &self.thread[0];
+                self.set_starred_for(m.account_id.clone(), vec![m.id.clone()], !m.is_starred, window, cx);
+                return;
+            }
             // The open conversation (a message window may hold just one of its messages).
             let acct = self.thread[0].account_id.clone();
             let mut conversations: Vec<ConversationId> = self.thread.iter().map(|m| m.conversation_id.clone()).collect();
@@ -5638,10 +5816,7 @@ impl MailWindow {
         };
         let mut by_account: std::collections::BTreeMap<AccountId, Vec<MessageId>> = std::collections::BTreeMap::new();
         for c in &targets {
-            let ids = self
-                .index_for(&c.account_id)
-                .map(|idx| idx.visible_message_ids_in(&c.id, &delete_view))
-                .unwrap_or_default();
+            let ids = self.visible_message_ids_in(c, &delete_view);
             if !ids.is_empty() {
                 by_account.entry(c.account_id.clone()).or_default().extend(ids);
             }
@@ -5653,6 +5828,7 @@ impl MailWindow {
         let what = match (targets.len(), total_ids) {
             (1, 1) => "this message".to_owned(),
             (1, n) => format!("the {n} messages in this conversation"),
+            (k, n) if !self.prefs.group_by_conversation && k == n => format!("the {n} selected messages"),
             (k, n) => format!("the {n} messages in these {k} conversations"),
         };
         let answer = window.prompt(

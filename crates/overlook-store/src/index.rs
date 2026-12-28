@@ -164,6 +164,56 @@ impl MailIndex {
         out
     }
 
+    /// Conversation or single-message summaries for a mailbox view, newest first.
+    /// When `grouped` is false, each message is evaluated against `view` and `focus`
+    /// independently and returned as its own single-message summary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conversations_including_mode(
+        &self,
+        owner_email: &str,
+        view: &MailboxView,
+        filter: ListFilter,
+        focus: Option<FocusTab>,
+        open: Option<&ConversationId>,
+        open_message: Option<&MessageId>,
+        grouped: bool,
+    ) -> Vec<ConversationSummary> {
+        if grouped {
+            return self.conversations_including(owner_email, view, filter, focus, open);
+        }
+        let mut out = Vec::new();
+        for m in self.matching_messages(view, focus) {
+            let keep = match filter {
+                ListFilter::All => true,
+                ListFilter::Unread => !m.is_read || open_message == Some(&m.id),
+                ListFilter::Attachments => m.has_attachments(),
+            };
+            if !keep {
+                continue;
+            }
+            if let Some(mut summary) = ConversationSummary::from_message_refs(&[m], owner_email, &self.pending) {
+                summary.snoozed_until = self.snoozes.get(&summary.id).copied();
+                out.push(summary);
+            }
+        }
+        if matches!(view, MailboxView::Kind(LabelKind::Snoozed)) {
+            out.sort_by(|a, b| {
+                a.snoozed_until
+                    .unwrap_or(Timestamp::MAX)
+                    .cmp(&b.snoozed_until.unwrap_or(Timestamp::MAX))
+                    .then_with(|| b.latest.cmp(&a.latest))
+                    .then_with(|| a.latest_message_id.cmp(&b.latest_message_id))
+            });
+        } else {
+            out.sort_by(|a, b| {
+                b.latest
+                    .cmp(&a.latest)
+                    .then_with(|| a.latest_message_id.cmp(&b.latest_message_id))
+            });
+        }
+        out
+    }
+
     /// Conversations belonging to `view` (and `focus`), yielded without per-conversation
     /// `Vec` allocations. Callers filter each slice by `in_trash == trash_view` to inspect
     /// only the messages visible in `view`. Shared by the list, `unread_in`, and sidebar counts.
@@ -242,6 +292,72 @@ impl MailIndex {
         })
     }
 
+    /// Individual messages belonging to `view` (and `focus`), evaluated independently so
+    /// unrelated folders (such as a Sent reply in an Inbox thread) never leak across views.
+    fn matching_messages<'a>(&'a self, view: &'a MailboxView, focus: Option<FocusTab>) -> impl Iterator<Item = &'a Message> + 'a {
+        let inbox = self.label_of_kind(LabelKind::Inbox);
+        let trash = self.label_of_kind(LabelKind::Trash);
+        let spam = self.label_of_kind(LabelKind::Spam);
+        let sent = self.label_of_kind(LabelKind::Sent);
+        let archive_folder = self
+            .labels
+            .iter()
+            .find(|l| l.kind == LabelKind::Archive && l.provider_id.is_some())
+            .map(|l| l.id.clone());
+        let trash_view = matches!(view, MailboxView::Kind(LabelKind::Trash));
+
+        self.by_conv.iter().flat_map(move |(conv_id, msgs)| {
+            let is_snoozed = self.snoozes.contains_key(conv_id);
+            let inbox = inbox.clone();
+            let trash = trash.clone();
+            let spam = spam.clone();
+            let sent = sent.clone();
+            let archive_folder = archive_folder.clone();
+            msgs.iter().filter(move |m| {
+                let in_trash = trash.as_ref().is_some_and(|t| m.has_label(t));
+                let in_spam = spam.as_ref().is_some_and(|s| m.has_label(s));
+                let matches_view = match view {
+                    MailboxView::Kind(LabelKind::Snoozed) => is_snoozed && !in_trash && !in_spam,
+                    MailboxView::Kind(LabelKind::Inbox) => {
+                        !is_snoozed && inbox.as_ref().is_some_and(|i| m.has_label(i)) && !in_trash
+                    }
+                    MailboxView::Label(id) => m.has_label(id) && !in_trash,
+                    MailboxView::Kind(LabelKind::Starred) => m.is_starred && !in_trash,
+                    MailboxView::Kind(LabelKind::Sent) => {
+                        sent.as_ref().is_some_and(|s| m.has_label(s)) && !in_trash
+                    }
+                    MailboxView::Kind(LabelKind::Trash) => in_trash,
+                    MailboxView::Kind(LabelKind::Spam) => in_spam,
+                    MailboxView::Kind(LabelKind::Archive) => {
+                        if let Some(archive) = &archive_folder {
+                            !in_trash && !in_spam && (m.has_label(archive) || m.label_ids.is_empty())
+                        } else {
+                            !in_trash
+                                && !in_spam
+                                && !inbox.as_ref().is_some_and(|i| m.has_label(i))
+                                && !sent.as_ref().is_some_and(|s| m.has_label(s))
+                        }
+                    }
+                    MailboxView::Kind(LabelKind::Drafts | LabelKind::Outbox | LabelKind::Container) => false,
+                    MailboxView::Kind(LabelKind::User) => m
+                        .label_ids
+                        .iter()
+                        .any(|l| self.label_kinds.get(l).copied() == Some(LabelKind::User)),
+                };
+                if !matches_view || in_trash != trash_view {
+                    return false;
+                }
+                if let Some(tab) = focus {
+                    let focused = classify_focus(m, &self.rules, &self.correspondents);
+                    if focused != (tab == FocusTab::Focused) {
+                        return false;
+                    }
+                }
+                true
+            })
+        })
+    }
+
     /// The messages of a conversation that `view` shows, oldest first: only the trashed
     /// ones inside Trash, only the others elsewhere. For deleting a row for good, which
     /// must not reach into other folders.
@@ -277,6 +393,17 @@ impl MailIndex {
         out
     }
 
+    /// Unread messages shown in `view`, respecting whether messages are grouped into conversations.
+    pub fn unread_in_mode(&self, owner_email: &str, view: &MailboxView, grouped: bool) -> Vec<MessageId> {
+        if grouped {
+            return self.unread_in(owner_email, view);
+        }
+        self.matching_messages(view, None)
+            .filter(|m| !m.is_read)
+            .map(|m| m.id.clone())
+            .collect()
+    }
+
     /// Unread conversation count for Inbox and labels, conversation count otherwise, for
     /// sidebar badges.
     pub fn view_count(&self, _owner_email: &str, view: &MailboxView, focus: Option<FocusTab>) -> usize {
@@ -290,6 +417,17 @@ impl MailIndex {
                         .iter()
                         .any(|m| !m.is_read && trash.as_ref().is_some_and(|t| m.has_label(t)) == trash_view)
             })
+            .count()
+    }
+
+    /// Sidebar badge count, respecting whether messages are grouped into conversations.
+    pub fn view_count_mode(&self, owner_email: &str, view: &MailboxView, focus: Option<FocusTab>, grouped: bool) -> usize {
+        if grouped {
+            return self.view_count(owner_email, view, focus);
+        }
+        let unread_only = matches!(view, MailboxView::Kind(LabelKind::Inbox) | MailboxView::Label(_));
+        self.matching_messages(view, focus)
+            .filter(|m| !unread_only || !m.is_read)
             .count()
     }
 
@@ -327,6 +465,43 @@ impl MailIndex {
             })
             .collect();
         out.sort_by_key(|c| std::cmp::Reverse(c.latest));
+        out
+    }
+
+    /// Search result summaries, respecting whether messages are grouped into conversations.
+    pub fn conversations_matching_including_mode(
+        &self,
+        hits: &BTreeSet<MessageId>,
+        owner_email: &str,
+        filter: ListFilter,
+        open: Option<&ConversationId>,
+        open_message: Option<&MessageId>,
+        grouped: bool,
+    ) -> Vec<ConversationSummary> {
+        if grouped {
+            return self.conversations_matching_including(hits, owner_email, filter, open);
+        }
+        let mut out = Vec::new();
+        for id in hits {
+            let Some(m) = self.message(id) else { continue };
+            let keep = match filter {
+                ListFilter::All => true,
+                ListFilter::Unread => !m.is_read || open_message == Some(&m.id),
+                ListFilter::Attachments => m.has_attachments(),
+            };
+            if !keep {
+                continue;
+            }
+            if let Some(mut summary) = ConversationSummary::from_message_refs(&[m], owner_email, &self.pending) {
+                summary.snoozed_until = self.snoozes.get(&summary.id).copied();
+                out.push(summary);
+            }
+        }
+        out.sort_by(|a, b| {
+            b.latest
+                .cmp(&a.latest)
+                .then_with(|| a.latest_message_id.cmp(&b.latest_message_id))
+        });
         out
     }
 

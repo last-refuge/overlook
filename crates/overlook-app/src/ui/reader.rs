@@ -617,7 +617,7 @@ impl MailWindow {
                         )
                     })
                     .when(self.can_snooze_account(&summary.account_id), |d| {
-                        let snooze_ref = super::ConversationRef::of(&summary);
+                        let snooze_ref = self.row_ref(&summary);
                         let tip = if summary.snoozed_until.is_some() {
                             "Change snooze time…"
                         } else {

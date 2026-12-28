@@ -223,13 +223,14 @@ impl MailWindow {
         self.account_counts_running = true;
         let store = self.store.clone();
         let focused = self.focused_enabled;
+        let grouped = self.prefs.group_by_conversation;
         cx.spawn(async move |this, cx| {
             let counts = cx
                 .background_spawn(async move {
                     others
                         .into_iter()
                         .map(|(id, email)| {
-                            let mut counts = store.mail_index(&id).map(|index| super::sidebar_counts(&index, &email, focused)).unwrap_or_default();
+                            let mut counts = store.mail_index(&id).map(|index| super::sidebar_counts(&index, &email, focused, grouped)).unwrap_or_default();
                             counts.insert(MailboxView::Kind(LabelKind::Drafts), store.drafts(&id, false).map(|d| d.len()).unwrap_or(0));
                             counts.insert(MailboxView::Kind(LabelKind::Outbox), store.drafts(&id, true).map(|d| d.len()).unwrap_or(0));
                             (id, counts)
@@ -315,7 +316,7 @@ impl MailWindow {
                 return;
             }
         }
-        let unread = self.mail_index.unread_in(&self.account.email, &view);
+        let unread = self.mail_index.unread_in_mode(&self.account.email, &view, self.prefs.group_by_conversation);
         if !unread.is_empty() {
             self.apply_local(overlook_store::LocalChange::SetRead { message_ids: unread, read: true }, window, cx);
         }
@@ -383,8 +384,8 @@ impl MailWindow {
                 if kind == LabelKind::Trash {
                     this.delete_folders_in_trash(&account, window, cx);
                 }
-                if this.selected.as_ref().is_some_and(|s| !this.conversations.iter().any(|c| super::ConversationRef::of(c) == *s)) {
-                    this.set_selected(this.conversations.first().map(super::ConversationRef::of));
+                if this.selected.as_ref().is_some_and(|s| !this.conversations.iter().any(|c| this.row_ref(c) == *s)) {
+                    this.set_selected(this.conversations.first().map(|c| this.row_ref(c)));
                     this.expanded.clear();
                     this.load_thread(cx);
                 }

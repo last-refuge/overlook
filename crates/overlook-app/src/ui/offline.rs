@@ -128,10 +128,7 @@ impl MailWindow {
         let mut by_account: std::collections::BTreeMap<AccountId, Vec<MessageId>> = std::collections::BTreeMap::new();
         let view = if self.all_inboxes_active() { MailboxView::Kind(LabelKind::Inbox) } else { self.view.clone() };
         for c in &conversations {
-            let ids = self
-                .index_for(&c.account_id)
-                .map(|idx| idx.visible_message_ids_in(&c.id, &view))
-                .unwrap_or_default();
+            let ids = self.visible_message_ids_in(c, &view);
             if !ids.is_empty() {
                 by_account.entry(c.account_id.clone()).or_default().extend(ids);
             }
@@ -206,7 +203,7 @@ impl MailWindow {
                         }
                         // Move on only when the open conversation has gone; the rest of the
                         // selection is settled once the whole drag is done.
-                        let open_gone = this.selected.as_ref().is_some_and(|s| !this.conversations.iter().any(|c| ConversationRef::of(c) == *s));
+                        let open_gone = this.selected.as_ref().is_some_and(|s| !this.conversations.iter().any(|c| this.row_ref(c) == *s));
                         if (this.account.id == source.id || this.all_inboxes_active()) && open_gone && this.marked.len() <= 1 {
                             this.select_after_removal(next.clone(), window, cx);
                         }

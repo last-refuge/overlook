@@ -262,6 +262,8 @@ pub struct Prefs {
     /// notifications carry on; Quit ends it.
     pub keep_running: bool,
     // Mail
+    /// Group related messages into conversations in the list and reading pane.
+    pub group_by_conversation: bool,
     pub show_avatars: bool,
     pub show_previews: bool,
     /// Use dark message bodies when the app's active theme is dark.
@@ -311,6 +313,7 @@ impl Default for Prefs {
             event_reminders: true,
             sync_interval_secs: 30,
             keep_running: false,
+            group_by_conversation: true,
             show_avatars: true,
             show_previews: true,
             dark_message_body: false,
