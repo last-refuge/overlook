@@ -134,7 +134,7 @@ impl Palette {
             ResolvedTheme::Light => return Self::light(),
             ResolvedTheme::Dark => return Self::dark(),
             ResolvedTheme::SystemLight | ResolvedTheme::SystemDark => {
-                let desktop = DESKTOP.read().ok().and_then(|d| d.as_ref().map(|(_, p)| *p)).filter(|p| p.resolved == theme);
+                let desktop = DESKTOP.read().ok().and_then(|d| d.as_ref().map(|s| s.palette)).filter(|p| p.resolved == theme);
                 return desktop.unwrap_or_else(|| Self { resolved: theme, ..if theme.is_dark() { Self::dark() } else { Self::light() } });
             }
             // Background, surface, sidebar, text, muted, divider, control border,
@@ -510,12 +510,13 @@ pub fn system_appearance(appearance: WindowAppearance) -> SystemAppearance {
 }
 
 /// Resolves and applies the stored preference against the current system appearance.
-/// Follow system uses the desktop theme's colors when they can be read, and the desktop's
+/// Follow system uses the desktop theme's colors when they can be read (custom Overlook
+/// `colors.toml`, Omarchy `colors.toml`, or Noctalia `colors.json`), and the desktop's
 /// light/dark appearance otherwise. The colors are re-read on every call (at launch, on an
-/// appearance change, and when Omarchy's theme-set hook runs `overlook --reload-theme`); a
-/// changed desktop theme is applied, an unchanged one is not.
+/// appearance change, when the file changes, or on `overlook --reload-theme`); a changed
+/// desktop theme is applied, an unchanged one is not.
 pub fn apply_preference(pref: AppearancePreference, system: SystemAppearance, cx: &mut App) -> ResolvedTheme {
-    let desktop_changed = refresh_desktop_colors();
+    let desktop_changed = refresh_desktop_colors(system);
     let resolved = match (pref, desktop_theme()) {
         (AppearancePreference::FollowSystem, Some(desktop)) => desktop,
         _ => pref.resolve(system),
@@ -530,8 +531,23 @@ pub fn apply_preference(pref: AppearancePreference, system: SystemAppearance, cx
 
 // ------------------------------------------------------------- desktop theme
 
-/// The desktop theme's palette and the file text it came from.
-static DESKTOP: std::sync::RwLock<Option<(String, Palette)>> = std::sync::RwLock::new(None);
+struct DesktopState {
+    path: std::path::PathBuf,
+    source: String,
+    system: SystemAppearance,
+    name: Option<String>,
+    palette: Palette,
+}
+
+/// The active desktop theme's palette, source metadata, and display name.
+static DESKTOP: std::sync::RwLock<Option<DesktopState>> = std::sync::RwLock::new(None);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemeSourceKind {
+    OverlookToml,
+    OmarchyToml,
+    NoctaliaJson,
+}
 
 /// Omarchy's current theme: `~/.local/state/omarchy/current/theme` (older releases kept it
 /// under `~/.config/omarchy/current/theme`).
@@ -540,6 +556,43 @@ fn omarchy_theme_dirs() -> Vec<std::path::PathBuf> {
     let state = std::env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".local/state")));
     let config = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".config")));
     [state, config].into_iter().flatten().map(|base| base.join("omarchy/current/theme")).collect()
+}
+
+/// Candidate desktop theme files in priority order:
+/// 1. Overlook's own `colors.toml` (target for Matugen, Noctalia templates, or manual themes).
+/// 2. Omarchy's active `colors.toml`.
+/// 3. Noctalia's `colors.json` in config, cache, or state directories.
+fn desktop_theme_candidates() -> Vec<(ThemeSourceKind, std::path::PathBuf)> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".config")));
+    let cache = std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".cache")));
+    let state = std::env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".local/state")));
+
+    let mut out = Vec::new();
+    if let Some(dir) = std::env::var_os("OVERLOOK_CONFIG_DIR").filter(|v| !v.is_empty()).map(std::path::PathBuf::from) {
+        out.push((ThemeSourceKind::OverlookToml, dir.join("colors.toml")));
+    } else if let Some(base) = &config {
+        out.push((ThemeSourceKind::OverlookToml, base.join("overlook/colors.toml")));
+    }
+    for dir in omarchy_theme_dirs() {
+        out.push((ThemeSourceKind::OmarchyToml, dir.join("colors.toml")));
+    }
+    for base in [config, cache, state].into_iter().flatten() {
+        out.push((ThemeSourceKind::NoctaliaJson, base.join("noctalia/colors.json")));
+    }
+    out
+}
+
+/// Cheap metadata snapshot of candidate desktop theme files for live-reload checks.
+pub(crate) fn desktop_theme_stamp() -> Vec<Option<(u64, Option<std::time::SystemTime>)>> {
+    desktop_theme_candidates()
+        .into_iter()
+        .map(|(_, path)| {
+            std::fs::metadata(&path)
+                .ok()
+                .map(|m| (m.len(), m.modified().ok()))
+        })
+        .collect()
 }
 
 /// Marks the hook as Overlook's, so it is only ever rewritten by Overlook.
@@ -582,32 +635,65 @@ if command -v overlook >/dev/null; then\n  overlook --reload-theme\nelif [[ -x $
 }
 
 /// Re-reads the desktop colors; true when they changed since the last read.
-fn refresh_desktop_colors() -> bool {
-    let source = omarchy_theme_dirs().into_iter().find_map(|dir| std::fs::read_to_string(dir.join("colors.toml")).ok());
+fn refresh_desktop_colors(system: SystemAppearance) -> bool {
+    let found = desktop_theme_candidates()
+        .into_iter()
+        .find_map(|(kind, path)| std::fs::read_to_string(&path).ok().map(|source| (kind, path, source)));
     let Ok(mut slot) = DESKTOP.write() else { return false };
-    if slot.as_ref().map(|(text, _)| text) == source.as_ref() {
+    let Some((kind, path, source)) = found else {
+        let had = slot.is_some();
+        *slot = None;
+        return had;
+    };
+    if slot
+        .as_ref()
+        .is_some_and(|s| s.path == path && s.source == source && s.system == system)
+    {
         return false;
     }
-    *slot = source.and_then(|text| desktop_palette(&text).map(|p| (text, p)));
+    let parsed = match kind {
+        ThemeSourceKind::OverlookToml => parse_toml_theme(&source)
+            .map(|(palette, name)| (palette, name.or_else(|| Some("Custom".to_owned())))),
+        ThemeSourceKind::OmarchyToml => parse_toml_theme(&source)
+            .map(|(palette, name)| (palette, omarchy_theme_name(&path).or(name))),
+        ThemeSourceKind::NoctaliaJson => parse_noctalia_theme(&source, system)
+            .map(|(palette, name)| (palette, name.or_else(|| Some("Noctalia".to_owned())))),
+    };
+    *slot = parsed.map(|(palette, name)| DesktopState { path, source, system, name, palette });
     true
 }
 
 /// The desktop theme to use for Follow system, when its colors were readable.
 pub fn desktop_theme() -> Option<ResolvedTheme> {
-    DESKTOP.read().ok().and_then(|d| d.as_ref().map(|(_, p)| p.resolved))
+    DESKTOP.read().ok().and_then(|d| d.as_ref().map(|s| s.palette.resolved))
 }
 
-/// The desktop theme's name for menus ("Tokyo Night"), when Omarchy names it.
+/// The active desktop theme's display name for menus (cached when colors are refreshed).
 pub fn desktop_theme_name() -> Option<String> {
-    desktop_theme()?;
-    let name = omarchy_theme_dirs().into_iter().find_map(|dir| std::fs::read_to_string(dir.with_file_name("theme.name")).ok())?;
+    DESKTOP.read().ok().and_then(|d| d.as_ref().and_then(|s| s.name.clone()))
+}
+
+fn omarchy_theme_name(colors_path: &std::path::Path) -> Option<String> {
+    let name = std::fs::read_to_string(colors_path.parent()?.with_file_name("theme.name")).ok()?;
     let words: Vec<String> = name.trim().split(['-', '_', ' ']).filter(|w| !w.is_empty()).map(overlook_core::text::capitalize).collect();
     (!words.is_empty()).then(|| words.join(" "))
 }
 
 fn parse_hex(value: &str) -> Option<Hsla> {
     let hex = value.trim().trim_start_matches('#');
-    (hex.len() == 6).then(|| u32::from_str_radix(hex, 16).ok()).flatten().map(c)
+    let rgb = match hex.len() {
+        6 | 8 => u32::from_str_radix(&hex[..6], 16).ok()?,
+        3 | 4 => {
+            let mut chars = hex.chars();
+            let expand = |ch: char| ch.to_digit(16).map(|d| (d << 4) | d);
+            let r = expand(chars.next()?)?;
+            let g = expand(chars.next()?)?;
+            let b = expand(chars.next()?)?;
+            (r << 16) | (g << 8) | b
+        }
+        _ => return None,
+    };
+    Some(c(rgb))
 }
 
 pub(crate) fn relative_luminance(color: Hsla) -> f32 {
@@ -631,44 +717,56 @@ fn readable(color: Hsla, background: Hsla, toward: Hsla, ratio: f32) -> Hsla {
     (0..=20).map(|step| mix(color, toward, step as f32 / 20.)).find(|c| contrast(*c, background) >= ratio).unwrap_or(toward)
 }
 
-/// A palette from Omarchy's `colors.toml` (`key = "#rrggbb"` lines). Needs at least the
-/// background, foreground and accent; other keys fall back to blends of those.
-fn desktop_palette(source: &str) -> Option<Palette> {
-    let mut values = std::collections::HashMap::new();
-    for line in source.lines() {
-        let Some((key, value)) = line.split_once('=') else { continue };
-        values.insert(key.trim().to_owned(), value.trim().trim_matches('"').to_owned());
-    }
-    let get = |key: &str| values.get(key).and_then(|v| parse_hex(v));
-    let surface = get("background")?;
-    let foreground = get("foreground")?;
-    let accent = get("accent").or_else(|| get("blue"))?;
-    let dark = match values.get("mode").map(String::as_str) {
-        Some("dark") => true,
-        Some("light") => false,
-        _ => relative_luminance(surface) < relative_luminance(foreground),
-    };
+struct DesktopColorInput {
+    mode: Option<bool>,
+    surface: Hsla,
+    foreground: Hsla,
+    accent: Hsla,
+    on_accent: Option<Hsla>,
+    frame: Option<Hsla>,
+    raised: Option<Hsla>,
+    selection: Option<Hsla>,
+    bright_foreground: Option<Hsla>,
+    muted_foreground: Option<Hsla>,
+    divider: Option<Hsla>,
+    success: Option<Hsla>,
+    warning: Option<Hsla>,
+    error: Option<Hsla>,
+    brand_accent: Option<Hsla>,
+    label_plum: Option<Hsla>,
+    label_amber: Option<Hsla>,
+}
+
+fn build_desktop_palette(input: DesktopColorInput) -> Palette {
+    let surface = input.surface;
+    let foreground = input.foreground;
+    let accent = input.accent;
+    let dark = input.mode.unwrap_or_else(|| relative_luminance(surface) < relative_luminance(foreground));
     let base = if dark { Palette::dark() } else { Palette::light() };
     let (white, black) = (c(0xFFFFFF), c(0x000000));
     let ink = if dark { white } else { black };
-    let frame = get("dark_background").unwrap_or_else(|| shade(surface, 0.12));
-    let raised = get("lighter_background").unwrap_or_else(|| mix(surface, foreground, 0.06));
-    let selection = get("selection").filter(|s| contrast(*s, surface) > 1.1).unwrap_or_else(|| mix(surface, accent, 0.25));
-    let selection_text = readable(get("bright_foreground").unwrap_or(foreground), selection, ink, 4.5);
-    let on_action = if contrast(accent, surface) >= contrast(accent, white) { surface } else { white };
-    let tone = |key: &str, fallback: Hsla| readable(get(key).unwrap_or(fallback), surface, ink, 4.5);
+    let frame = input.frame.unwrap_or_else(|| shade(surface, 0.12));
+    let raised = input.raised.unwrap_or_else(|| mix(surface, foreground, 0.06));
+    let selection = input.selection.filter(|s| contrast(*s, surface) > 1.1).unwrap_or_else(|| mix(surface, accent, 0.25));
+    let selection_text = readable(input.bright_foreground.unwrap_or(foreground), selection, ink, 4.5);
+    let on_action = input
+        .on_accent
+        .filter(|on| contrast(*on, accent) >= 4.5)
+        .unwrap_or_else(|| if contrast(accent, surface) >= contrast(accent, white) { surface } else { white });
+    let tone = |color: Option<Hsla>, fallback: Hsla| readable(color.unwrap_or(fallback), surface, ink, 4.5);
     let foreground = readable(foreground, surface, ink, 4.5);
-    let muted = readable(get("dark_foreground").unwrap_or_else(|| mix(foreground, surface, 0.4)), surface, foreground, 4.5);
+    let muted_source = input.muted_foreground.unwrap_or_else(|| mix(foreground, surface, 0.4));
+    let muted = readable(muted_source, surface, foreground, 4.5);
     let accent_text = readable(accent, surface, ink, 4.5);
-    Some(Palette {
+    Palette {
         resolved: if dark { ResolvedTheme::SystemDark } else { ResolvedTheme::SystemLight },
         background: frame,
         surface,
         sidebar: frame,
         foreground,
         muted,
-        divider: get("muted").unwrap_or_else(|| mix(surface, foreground, 0.18)),
-        control_border: readable(get("dark_foreground").unwrap_or_else(|| mix(surface, foreground, 0.4)), surface, foreground, 3.0),
+        divider: input.divider.unwrap_or_else(|| mix(surface, foreground, 0.18)),
+        control_border: readable(muted_source, surface, foreground, 3.0),
         hover: raised,
         accent: accent_text,
         action: accent,
@@ -676,17 +774,142 @@ fn desktop_palette(source: &str) -> Option<Palette> {
         selection,
         selection_text,
         focus: accent,
-        success: tone("green", base.success),
-        warning: tone("yellow", base.warning),
-        error: tone("red", base.error),
-        brand_accent: get("orange").or_else(|| get("yellow")).unwrap_or(base.brand_accent),
+        success: tone(input.success, base.success),
+        warning: tone(input.warning, base.warning),
+        error: tone(input.error, base.error),
+        brand_accent: input.brand_accent.unwrap_or(base.brand_accent),
         avatar: selection,
         avatar_ink: selection_text,
         chip: raised,
         label_slate: accent_text,
-        label_plum: tone("magenta", base.label_plum),
-        label_amber: tone("yellow", base.label_amber),
-    })
+        label_plum: tone(input.label_plum, base.label_plum),
+        label_amber: tone(input.label_amber, base.label_amber),
+    }
+}
+
+/// A palette from Omarchy's or a custom `colors.toml` (`key = "#rrggbb"` lines).
+/// Accepts both Omarchy and Material/Matugen/Noctalia key names.
+fn parse_toml_theme(source: &str) -> Option<(Palette, Option<String>)> {
+    let mut values = std::collections::HashMap::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else { continue };
+        let value = value.trim();
+        let unquoted = value
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(value);
+        values.insert(key.trim().to_owned(), unquoted.to_owned());
+    }
+    let get = |keys: &[&str]| keys.iter().find_map(|k| values.get(*k).and_then(|v| parse_hex(v)));
+    let surface = get(&["background", "surface"])?;
+    let foreground = get(&["foreground", "on_surface", "on_background"])?;
+    let accent = get(&["accent", "primary", "blue"])?;
+    let mode = match values.get("mode").map(String::as_str) {
+        Some("dark") => Some(true),
+        Some("light") => Some(false),
+        _ => None,
+    };
+    let name = values
+        .get("name")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let palette = build_desktop_palette(DesktopColorInput {
+        mode,
+        surface,
+        foreground,
+        accent,
+        on_accent: get(&["on_accent", "on_primary"]),
+        frame: get(&["dark_background", "surface_container_lowest", "surface_dim"]),
+        raised: get(&["lighter_background", "surface_variant", "surface_container", "surface_container_high"]),
+        selection: get(&["selection", "primary_container", "selection_background"]),
+        bright_foreground: get(&["bright_foreground", "on_primary_container"]),
+        muted_foreground: get(&["dark_foreground", "on_surface_variant"]),
+        divider: get(&["muted", "outline_variant", "outline"]),
+        success: get(&["green", "success"]),
+        warning: get(&["yellow", "warning", "secondary"]),
+        error: get(&["red", "error"]),
+        brand_accent: get(&["orange", "tertiary", "yellow"]),
+        label_plum: get(&["magenta", "tertiary"]),
+        label_amber: get(&["yellow", "secondary"]),
+    });
+    Some((palette, name))
+}
+
+#[cfg(test)]
+fn desktop_palette(source: &str) -> Option<Palette> {
+    parse_toml_theme(source).map(|(palette, _)| palette)
+}
+
+/// Parses either flat Noctalia v4 `colors.json` (`mSurface`, `mOnSurface`, `mPrimary`, ...)
+/// or nested Noctalia v5 palette JSON (`{ "dark": { ... }, "light": { ... } }`).
+fn parse_noctalia_theme(source: &str, system: SystemAppearance) -> Option<(Palette, Option<String>)> {
+    let root: serde_json::Value = serde_json::from_str(source).ok()?;
+    let root_obj = root.as_object()?;
+    let name = root_obj
+        .get("name")
+        .or_else(|| root_obj.get("base"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let dark_obj = root_obj.get("dark").and_then(|v| v.as_object());
+    let light_obj = root_obj.get("light").and_then(|v| v.as_object());
+    let (obj, mode) = match (dark_obj, light_obj) {
+        (Some(d), Some(l)) => {
+            if system == SystemAppearance::Light {
+                (l, Some(false))
+            } else {
+                (d, Some(true))
+            }
+        }
+        (Some(d), None) => (d, Some(true)),
+        (None, Some(l)) => (l, Some(false)),
+        (None, None) => {
+            let mode = match root_obj.get("mode").and_then(|v| v.as_str()) {
+                Some("dark") => Some(true),
+                Some("light") => Some(false),
+                _ => None,
+            };
+            (root_obj, mode)
+        }
+    };
+    let pick = |keys: &[&str]| keys.iter().find_map(|k| obj.get(*k).and_then(|v| v.as_str()).and_then(parse_hex));
+    let pick_terminal = |key: &str| {
+        obj.get("terminal")
+            .and_then(|t| t.get("normal"))
+            .and_then(|n| n.get(key))
+            .and_then(|v| v.as_str())
+            .and_then(parse_hex)
+    };
+    let surface = pick(&["mSurface", "surface", "background"])?;
+    let foreground = pick(&["mOnSurface", "on_surface", "on_background", "foreground"])?;
+    let accent = pick(&["mPrimary", "primary", "accent"])?;
+    let palette = build_desktop_palette(DesktopColorInput {
+        mode,
+        surface,
+        foreground,
+        accent,
+        on_accent: pick(&["mOnPrimary", "on_primary"]),
+        frame: pick(&["mSurfaceContainerLowest", "surface_container_lowest", "mSurfaceDim", "surface_dim"]),
+        raised: pick(&["mSurfaceVariant", "surface_variant", "mSurfaceContainer", "surface_container"]),
+        selection: pick(&["mPrimaryContainer", "primary_container"]),
+        bright_foreground: pick(&["mOnPrimaryContainer", "on_primary_container", "mOnSurface", "on_surface"]),
+        muted_foreground: pick(&["mOnSurfaceVariant", "on_surface_variant"]),
+        divider: pick(&["mOutlineVariant", "outline_variant", "mOutline", "outline"]),
+        success: pick_terminal("green").or_else(|| pick(&["green", "success"])),
+        warning: pick_terminal("yellow").or_else(|| pick(&["yellow", "warning", "mSecondary", "secondary"])),
+        error: pick(&["mError", "error"]).or_else(|| pick_terminal("red")),
+        brand_accent: pick(&["mTertiary", "tertiary", "mSecondary", "secondary"]),
+        label_plum: pick_terminal("magenta").or_else(|| pick(&["mTertiary", "tertiary"])),
+        label_amber: pick_terminal("yellow").or_else(|| pick(&["mSecondary", "secondary"])),
+    });
+    Some((palette, name))
 }
 
 #[cfg(test)]
@@ -783,7 +1006,13 @@ magenta = "#ad8ee6"
     #[test]
     fn desktop_dark_theme_rewrites_every_built_in_dark_color() {
         let p = desktop_palette(TOKYO_NIGHT).unwrap();
-        *DESKTOP.write().unwrap() = Some((TOKYO_NIGHT.to_owned(), p));
+        *DESKTOP.write().unwrap() = Some(DesktopState {
+            path: std::path::PathBuf::from("colors.toml"),
+            source: TOKYO_NIGHT.to_owned(),
+            system: SystemAppearance::Dark,
+            name: Some("Tokyo Night".to_owned()),
+            palette: p,
+        });
         let colors = component_colors(ResolvedTheme::SystemDark);
         assert_eq!(colors["background"].as_str(), Some("#13141C"));
         assert_eq!(colors["popover.background"].as_str(), Some("#1A1B26"));
@@ -795,6 +1024,93 @@ magenta = "#ad8ee6"
             assert!(!built_in.contains(value) || dark[key].as_str() != Some(value), "{key} kept the built-in {value}");
         }
         let _ = component_theme(ResolvedTheme::SystemDark, &overlook_core::FontPrefs::default());
+    }
+
+    #[test]
+    fn noctalia_json_and_material_toml_produce_readable_palettes() {
+        let assert_readable = |p: &Palette| {
+            for (fg, bg) in [
+                (p.foreground, p.surface),
+                (p.muted, p.surface),
+                (p.accent, p.surface),
+                (p.selection_text, p.selection),
+                (p.on_action, p.action),
+                (p.error, p.surface),
+                (p.success, p.surface),
+            ] {
+                assert!(contrast(fg, bg) >= 4.5, "contrast {} for {:?}", contrast(fg, bg), p.resolved);
+            }
+        };
+
+        let flat_v4 = r##"{
+            "mPrimary": "#89b4fa",
+            "mOnPrimary": "#11111b",
+            "mSurface": "#1e1e2e",
+            "mOnSurface": "#cdd6f4",
+            "mSurfaceVariant": "#313244",
+            "mOnSurfaceVariant": "#a6adc8",
+            "mOutline": "#45475a",
+            "mError": "#f38ba8"
+        }"##;
+        let (p_v4, _) = parse_noctalia_theme(flat_v4, SystemAppearance::Dark).expect("v4 palette");
+        assert_eq!(p_v4.resolved, ResolvedTheme::SystemDark);
+        assert_eq!(color_hex(p_v4.surface), "#1E1E2E");
+        assert_eq!(color_hex(p_v4.action), "#89B4FA");
+        assert_readable(&p_v4);
+
+        let nested_v5 = r##"{
+            "version": 2,
+            "base": "Gruvbox",
+            "dark": {
+                "primary": "#a9b665",
+                "on_primary": "#282828",
+                "secondary": "#d8a657",
+                "tertiary": "#7db2ba",
+                "error": "#ea6962",
+                "surface": "#282828",
+                "on_surface": "#d4be98",
+                "surface_variant": "#32302f",
+                "on_surface_variant": "#a89984",
+                "outline": "#504945"
+            },
+            "light": {
+                "primary": "#607b3c",
+                "on_primary": "#fbf1c7",
+                "secondary": "#b47109",
+                "tertiary": "#367d87",
+                "error": "#9d0006",
+                "surface": "#fbf1c7",
+                "on_surface": "#3c3836",
+                "surface_variant": "#ebdbb2",
+                "on_surface_variant": "#665c54",
+                "outline": "#bdae93"
+            }
+        }"##;
+        let (p_dark, name) = parse_noctalia_theme(nested_v5, SystemAppearance::Dark).expect("v5 dark");
+        assert_eq!(name.as_deref(), Some("Gruvbox"));
+        assert_eq!(p_dark.resolved, ResolvedTheme::SystemDark);
+        assert_readable(&p_dark);
+
+        let (p_light, _) = parse_noctalia_theme(nested_v5, SystemAppearance::Light).expect("v5 light");
+        assert_eq!(p_light.resolved, ResolvedTheme::SystemLight);
+        assert_readable(&p_light);
+
+        let material_toml = r##"
+# Generated from wallpaper
+name = 'Wallpaper'
+surface = '#141218ff'
+on_surface = '#e6e0e9'
+primary = '#d0bcff'
+on_primary = '#381e72'
+surface_variant = '#211f26'
+on_surface_variant = '#cac4d0'
+outline_variant = '#49454f'
+"##;
+        let (p_toml, toml_name) = parse_toml_theme(material_toml).expect("material toml");
+        assert_eq!(toml_name.as_deref(), Some("Wallpaper"));
+        assert_eq!(p_toml.resolved, ResolvedTheme::SystemDark);
+        assert_eq!(color_hex(p_toml.surface), "#141218");
+        assert_readable(&p_toml);
     }
 
     #[test]

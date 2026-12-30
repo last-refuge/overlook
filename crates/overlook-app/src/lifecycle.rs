@@ -134,6 +134,7 @@ pub fn start(store: Arc<Store>, sample: SampleProvider, hidden: bool, cx: &mut A
     watch_for_upgrades(cx);
     keep_tray(cx);
     watch_reminders(cx);
+    watch_desktop_theme(cx);
 }
 
 /// Registers a mail window so its draft gets a chance to save before Quit.
@@ -686,6 +687,46 @@ pub(crate) fn set_reminder_preferences(prefs: &Prefs, cx: &mut App) {
     if cx.has_global::<Lifecycle>() {
         cx.global_mut::<Lifecycle>().reminder_prefs = reminder_preferences(prefs);
     }
+}
+
+fn watch_desktop_theme(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let mut last_stamp = cx.background_executor().spawn(async move { crate::theme::desktop_theme_stamp() }).await;
+        loop {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let should_check = cx.update(|cx| {
+                if !cx.has_global::<Lifecycle>() || cx.global::<Lifecycle>().hidden {
+                    return false;
+                }
+                cx.try_global::<crate::ui::AppearanceGlobal>()
+                    .is_none_or(|g| g.0 == AppearancePreference::FollowSystem)
+            });
+            if !should_check {
+                continue;
+            }
+            let stamp = cx
+                .background_executor()
+                .spawn(async move { crate::theme::desktop_theme_stamp() })
+                .await;
+            if stamp != last_stamp {
+                last_stamp = stamp;
+                cx.update(|cx| {
+                    let pref = cx
+                        .try_global::<crate::ui::AppearanceGlobal>()
+                        .map(|g| g.0)
+                        .unwrap_or_default();
+                    if pref == AppearancePreference::FollowSystem {
+                        crate::theme::apply_preference(
+                            pref,
+                            crate::theme::system_appearance(cx.window_appearance()),
+                            cx,
+                        );
+                    }
+                });
+            }
+        }
+    })
+    .detach();
 }
 
 fn watch_reminders(cx: &mut App) {
