@@ -1636,7 +1636,7 @@ impl MailWindow {
             Request::Show(_) => window.activate_window(),
             Request::Quit | Request::Reminders(_) => {}
             Request::SyncNow => self.sync_now(window, cx),
-            // Omarchy's theme-set hook asks for the desktop theme to be read again.
+            // Omarchy's theme-set hook, Noctalia, Matugen, or the user asks for the desktop theme to be read again.
             Request::ReloadTheme => {
                 theme::apply_preference(self.appearance, theme::system_appearance(window.appearance()), cx);
             }
