@@ -681,14 +681,17 @@ fn omarchy_theme_name(colors_path: &std::path::Path) -> Option<String> {
 
 fn parse_hex(value: &str) -> Option<Hsla> {
     let hex = value.trim().trim_start_matches('#');
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let rgb = match hex.len() {
-        6 | 8 => u32::from_str_radix(&hex[..6], 16).ok()?,
+        6 | 8 => u32::from_str_radix(hex.get(..6)?, 16).ok()?,
         3 | 4 => {
-            let mut chars = hex.chars();
-            let expand = |ch: char| ch.to_digit(16).map(|d| (d << 4) | d);
-            let r = expand(chars.next()?)?;
-            let g = expand(chars.next()?)?;
-            let b = expand(chars.next()?)?;
+            let mut bytes = hex.bytes();
+            let expand = |b: u8| (b as char).to_digit(16).map(|d| (d << 4) | d);
+            let r = expand(bytes.next()?)?;
+            let g = expand(bytes.next()?)?;
+            let b = expand(bytes.next()?)?;
             (r << 16) | (g << 8) | b
         }
         _ => return None,
