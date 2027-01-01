@@ -386,6 +386,15 @@ fn light_component_colors(colors: &mut serde_json::Value, p: &Palette) {
     ] {
         colors[key] = serde_json::Value::String(color_hex(value));
     }
+    let on_action = serde_json::Value::String(color_hex(p.on_action));
+    for key in [
+        "primary.foreground",
+        "button.primary.foreground",
+        "sidebar.primary.foreground",
+        "info.foreground",
+    ] {
+        colors[key] = on_action.clone();
+    }
 }
 
 fn color_rgb(color: Hsla) -> u32 {
@@ -755,7 +764,19 @@ fn build_desktop_palette(input: DesktopColorInput) -> Palette {
     let on_action = input
         .on_accent
         .filter(|on| contrast(*on, accent) >= 4.5)
-        .unwrap_or_else(|| if contrast(accent, surface) >= contrast(accent, white) { surface } else { white });
+        .unwrap_or_else(|| {
+            let (surface_c, white_c) = (contrast(accent, surface), contrast(accent, white));
+            if surface_c >= white_c && surface_c >= 4.5 {
+                surface
+            } else if white_c >= 4.5 {
+                white
+            } else {
+                [surface, white, foreground, black]
+                    .into_iter()
+                    .max_by(|a, b| contrast(accent, *a).total_cmp(&contrast(accent, *b)))
+                    .unwrap_or(ink)
+            }
+        });
     let tone = |color: Option<Hsla>, fallback: Hsla| readable(color.unwrap_or(fallback), surface, ink, 4.5);
     let foreground = readable(foreground, surface, ink, 4.5);
     let muted_source = input.muted_foreground.unwrap_or_else(|| mix(foreground, surface, 0.4));
